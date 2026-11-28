@@ -1,0 +1,20 @@
+# Secrets and local data
+.env
+*.db
+*.db-wal
+*.db-shm
+data/real/
+
+# Private prep: never pushed (plans, decision log, interview prep, setup notes)
+private/
+CLAUDE.local.md
+
+# Claude Code local config, commands and agents
+.claude/
+
+# Python and tooling
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.log
