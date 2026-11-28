@@ -5,6 +5,9 @@
 *.db-shm
 data/real/
 
+# Throwaway Phase 0 experiments; may contain real anonymized SMS
+spikes/
+
 # Private prep: never pushed (plans, decision log, interview prep, setup notes)
 private/
 CLAUDE.local.md
