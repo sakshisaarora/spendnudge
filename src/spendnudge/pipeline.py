@@ -1,15 +1,38 @@
 import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from spendnudge.config import Settings
+from spendnudge.domain.classify import (
+    classify_kind,
+    is_person_to_person,
+    normalize_merchant,
+    structural_review_reason,
+)
 from spendnudge.domain.dedupe import message_hmac
 from spendnudge.domain.filters import FilterReason, classify_sms
+from spendnudge.domain.ist import ist_day_bounds
+from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, ReviewReason
 from spendnudge.domain.redaction import find_account_label, redact
-from spendnudge.storage.repository import insert_message
+from spendnudge.parsers.registry import parse_sms
+from spendnudge.storage import repository as repo
+from spendnudge.storage.db import connect, utc_now
 
 logger = logging.getLogger(__name__)
+
+Categorizer = Callable[[str], CategoryResult]
+
+
+def no_llm(merchant: str) -> CategoryResult:
+    """Categorizer used when no LLM is configured: every unknown merchant goes to review."""
+    return CategoryResult(None, ReviewReason.LLM_UNAVAILABLE)
+
+
+class UnparseableMessage(Exception):
+    pass
 
 
 class IngestStatus(StrEnum):
@@ -31,7 +54,7 @@ def ingest_sms(conn: sqlite3.Connection, text: str, settings: Settings, received
     account_label = find_account_label(text, settings.account_labels)
     redacted = redact(text, otp=reason is FilterReason.OTP)
 
-    stored = insert_message(
+    stored = repo.insert_message(
         conn,
         source="sms",
         redacted_text=redacted,
@@ -52,3 +75,110 @@ def ingest_sms(conn: sqlite3.Connection, text: str, settings: Settings, received
         fields["filter_reason"] = reason.value
     logger.info("sms ingested", extra={"fields": fields})
     return IngestResult(status=status, message_id=stored.id)
+
+
+def process_message(db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer) -> None:
+    """Background step: stored message -> transaction. Never raises; failures are recorded on the message."""
+    conn = connect(db_path)
+    try:
+        _process(conn, message_id, settings, categorizer)
+    except Exception as exc:
+        logger.exception("processing failed", extra={"fields": {"message_id": message_id}})
+        repo.mark_message_failed(conn, message_id, type(exc).__name__)
+    finally:
+        conn.close()
+
+
+def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, categorizer: Categorizer) -> None:
+    message = repo.get_message(conn, message_id)
+    if message is None or message["status"] not in ("received", "failed"):
+        return
+    if repo.has_transaction(conn, message_id):
+        with conn:
+            repo.set_message_status(conn, message_id, "processed")
+        return
+
+    parsed = parse_sms(message["redacted_text"])
+    if parsed is None:
+        raise UnparseableMessage
+
+    if parsed.reference_no and repo.reference_exists(conn, parsed.reference_no):
+        with conn:
+            repo.set_message_status(conn, message_id, "duplicate")
+        logger.info("duplicate reference", extra={"fields": {"message_id": message_id}})
+        return
+
+    kind = classify_kind(
+        parsed, message["redacted_text"], own_names=settings.own_names, own_vpas=settings.own_vpas
+    )
+    reason = structural_review_reason(parsed, kind, is_person_to_person(parsed, kind))
+    amount = -parsed.amount_paise if kind is Kind.REFUND else parsed.amount_paise
+    merchant_norm = normalize_merchant(parsed.merchant) if parsed.merchant else None
+    occurred_at = message["received_at"]
+
+    duplicate_of = None
+    if kind in COUNTED_KINDS:
+        start, end = ist_day_bounds(occurred_at)
+        duplicate_of = repo.find_near_duplicate(
+            conn,
+            other_source="chat" if message["source"] == "sms" else "sms",
+            amount_paise=amount,
+            direction=parsed.direction.value,
+            start_utc=start,
+            end_utc=end,
+        )
+        if duplicate_of is not None:
+            reason = ReviewReason.POSSIBLE_DUPLICATE
+
+    category: str | None = None
+    parse_method = "regex"
+    cache_llm_alias = False
+    if kind in COUNTED_KINDS and merchant_norm:
+        category = repo.find_alias(conn, merchant_norm)
+        # A remembered answer is how a person-to-person payee stops being asked about.
+        if category and reason is ReviewReason.PERSON_TO_PERSON:
+            reason = None
+        if category is None and reason is None:
+            result = categorizer(parsed.merchant)
+            if result.category is Category.OTHER:
+                reason = ReviewReason.LLM_OTHER
+            elif result.category is not None:
+                category, parse_method, cache_llm_alias = result.category.value, "llm", True
+            else:
+                reason = result.failure or ReviewReason.LLM_INVALID
+
+    if reason:
+        confidence = "low"
+    elif parse_method == "llm":
+        confidence = "medium"
+    else:
+        confidence = "high"
+
+    with conn:
+        repo.insert_transaction(
+            conn,
+            {
+                "message_id": message_id,
+                "amount_paise": amount,
+                "direction": parsed.direction.value,
+                "kind": kind.value,
+                "category": category,
+                "merchant_raw": parsed.merchant,
+                "merchant_norm": merchant_norm or None,
+                "reference_no": parsed.reference_no,
+                "parser": parsed.parser,
+                "parse_method": parse_method,
+                "confidence": confidence,
+                "status": "needs_review" if reason else "confirmed",
+                "review_reason": reason.value if reason else None,
+                "duplicate_of": duplicate_of,
+                "occurred_at": occurred_at,
+            },
+        )
+        if cache_llm_alias:
+            repo.upsert_alias(conn, merchant_norm, category, "llm", utc_now())
+        repo.set_message_status(conn, message_id, "processed")
+    logger.info(
+        "message processed",
+        extra={"fields": {"message_id": message_id, "kind": kind.value, "review_reason": reason}},
+    )

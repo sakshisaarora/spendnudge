@@ -55,7 +55,7 @@ def test_payment_is_stored_redacted_with_account_label(client, db):
     assert response.status_code == 202
     assert response.json()["status"] == "received"
     row = db.execute("SELECT * FROM messages WHERE id = ?", (response.json()["message_id"],)).fetchone()
-    assert row["status"] == "received"
+    assert row["status"] == "processed"
     assert row["source"] == "sms"
     assert row["account_label"] == "hdfc_savings"
     assert "XX1234" not in row["redacted_text"]

@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
 
-TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+from spendnudge.domain.ist import TIMESTAMP_FORMAT
 
 
 def format_utc(moment: datetime) -> str:

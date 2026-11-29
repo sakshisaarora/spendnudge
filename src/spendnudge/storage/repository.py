@@ -35,3 +35,86 @@ def insert_message(
         return StoredMessage(id=row["id"], is_new=True)
     existing = conn.execute("SELECT id FROM messages WHERE dedupe_hmac = ?", (dedupe_hmac,)).fetchone()
     return StoredMessage(id=existing["id"], is_new=False)
+
+
+def get_message(conn: sqlite3.Connection, message_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+
+def has_transaction(conn: sqlite3.Connection, message_id: int) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM transactions WHERE message_id = ?", (message_id,)).fetchone() is not None
+    )
+
+
+def reference_exists(conn: sqlite3.Connection, reference_no: str) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM transactions WHERE reference_no = ?", (reference_no,)).fetchone()
+        is not None
+    )
+
+
+def find_alias(conn: sqlite3.Connection, merchant_norm: str) -> str | None:
+    row = conn.execute(
+        "SELECT category FROM merchant_aliases WHERE merchant_norm = ?", (merchant_norm,)
+    ).fetchone()
+    return row["category"] if row else None
+
+
+def find_near_duplicate(
+    conn: sqlite3.Connection,
+    *,
+    other_source: str,
+    amount_paise: int,
+    direction: str,
+    start_utc: str,
+    end_utc: str,
+) -> int | None:
+    """Earliest live transaction from the other source with the same amount and direction in [start, end)."""
+    row = conn.execute(
+        """
+        SELECT t.id FROM transactions t JOIN messages m ON m.id = t.message_id
+        WHERE m.source = ? AND t.amount_paise = ? AND t.direction = ? AND t.status <> 'rejected'
+          AND t.occurred_at >= ? AND t.occurred_at < ?
+        ORDER BY t.id LIMIT 1
+        """,
+        (other_source, amount_paise, direction, start_utc, end_utc),
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def insert_transaction(conn: sqlite3.Connection, values: dict[str, object]) -> int:
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    return conn.execute(
+        f"INSERT INTO transactions ({columns}) VALUES ({placeholders}) RETURNING id", tuple(values.values())
+    ).fetchone()["id"]
+
+
+def upsert_alias(conn: sqlite3.Connection, merchant_norm: str, category: str, source: str, now: str) -> None:
+    """Insert or update an alias; a 'user' alias is never overwritten by 'llm'."""
+    conn.execute(
+        """
+        INSERT INTO merchant_aliases (merchant_norm, category, source, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (merchant_norm) DO UPDATE
+            SET category = excluded.category, source = excluded.source, updated_at = excluded.updated_at
+            WHERE excluded.source = 'user' OR merchant_aliases.source = 'llm'
+        """,
+        (merchant_norm, category, source, now),
+    )
+
+
+def set_message_status(conn: sqlite3.Connection, message_id: int, status: str) -> None:
+    conn.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
+
+
+def mark_message_failed(conn: sqlite3.Connection, message_id: int, error: str) -> None:
+    # Guarded so a slower duplicate worker cannot turn a processed message back into failed.
+    with conn:
+        conn.execute(
+            """
+            UPDATE messages SET status = 'failed', attempts = attempts + 1, last_error = ?
+            WHERE id = ? AND status IN ('received', 'failed')
+            """,
+            (error[:200], message_id),
+        )

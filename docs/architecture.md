@@ -106,14 +106,14 @@ Rules also re-run when a transaction's category or kind changes; alert keys make
 Message status: `filtered` at ingest, otherwise `received`, then `processed`, `failed`, or `duplicate` (its UPI reference already exists). Chat entries enter at the parse step with `source = chat`.
 
 ## Kinds and exclusions
-Bank and account: the matching parser is recorded as `parser` (bank name only). Last-4 digits found in memory are mapped to an own-account label from config (e.g. `hdfc_savings`, `icici_card`) and stored as `account_label`; the digits are never stored. Card-bill matching uses this label.
+Bank and account: the matching parser is recorded as `parser` (bank name only). Last-4 digits found in memory are mapped to an own-account label from config (e.g. `hdfc_savings`, `icici_card`) and stored as `account_label`; the digits are never stored.
 
 Every stored debit and credit gets one kind at classification time (v1 rules; deferred designs are in `docs/spec.md` section 17):
 
 | Kind | v1 rule | In budgets and alerts |
 |---|---|---|
 | `self_transfer` | Debit to, or credit from, an own name/VPA in config; or the user taps "my own transfer" on a person-to-person debit | No |
-| `card_bill_payment` | Card-bill patterns ("credit card", "CC payment") or an own card label; also the card-side "payment received" credit | No |
+| `card_bill_payment` | Card-bill wording ("credit card", "card bill", "CC payment"); also the card-side "payment received on your ... card" credit | No |
 | `refund` | Credit with refund/reversal wording; unlinked negative | Reduces spend |
 | `income` | Any other credit | No |
 | `spend` | Any other debit | Yes |
