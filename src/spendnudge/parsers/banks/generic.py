@@ -1,7 +1,7 @@
 import re
 
 from spendnudge.domain.models import Direction, ParsedSms
-from spendnudge.parsers.base import AMOUNT, amount_paise
+from spendnudge.parsers.base import AMOUNT, amount_paise, upi_reference
 
 NAME = "generic"
 
@@ -11,7 +11,10 @@ _CREDIT_WORD = re.compile(r"\b(?:credited|received|refund(?:ed)?|reversed)\b", r
 
 
 def parse(text: str) -> ParsedSms | None:
-    """Fallback for unknown formats: amount and direction only, so the row always goes to review."""
+    """Fallback for unknown formats: amount, direction and UPI reference; the row always goes to review.
+
+    The reference lets a UPI-app SMS collapse into the bank SMS for the same payment.
+    """
     match = _AMOUNT.search(text)
     if not match or (amount := amount_paise(match)) is None:
         return None
@@ -23,4 +26,4 @@ def parse(text: str) -> ParsedSms | None:
         direction = Direction.DEBIT
     else:
         direction = Direction.CREDIT
-    return ParsedSms(amount, direction, None, None, None, NAME)
+    return ParsedSms(amount, direction, None, None, upi_reference(text), NAME)

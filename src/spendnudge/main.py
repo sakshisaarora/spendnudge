@@ -4,12 +4,12 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from spendnudge.config import Settings
-from spendnudge.pipeline import IngestResult, IngestStatus, ingest_sms
+from spendnudge.pipeline import Categorizer, IngestResult, IngestStatus, ingest_sms, no_llm, process_message
 from spendnudge.storage.db import connect, init_db, utc_now
 
 logger = logging.getLogger("spendnudge")
@@ -39,7 +39,7 @@ def configure_logging() -> None:
     root.setLevel(logging.INFO)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, categorizer: Categorizer = no_llm) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
@@ -69,7 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"status": "ok", "db": "ok"})
 
     @app.post("/sms")
-    async def receive_sms(request: Request) -> JSONResponse:
+    async def receive_sms(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
         supplied = request.headers.get("x-webhook-secret", "")
         expected = settings.webhook_secret.get_secret_value()
         if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
@@ -90,6 +90,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"error": "empty"}, status_code=400)
 
         result = await run_in_threadpool(_ingest, text)
+        if result.status is IngestStatus.RECEIVED:
+            background_tasks.add_task(
+                process_message, settings.db_path, result.message_id, settings, categorizer
+            )
         status_code = 200 if result.status is IngestStatus.DUPLICATE else 202
         return JSONResponse({"status": result.status.value, "message_id": result.message_id}, status_code)
 
