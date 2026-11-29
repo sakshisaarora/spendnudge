@@ -16,10 +16,16 @@ from spendnudge.domain.dedupe import message_hmac
 from spendnudge.domain.filters import FilterReason, classify_sms
 from spendnudge.domain.ist import ist_day_bounds
 from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, LlmCall, ReviewReason
-from spendnudge.domain.money import format_rupees
 from spendnudge.domain.redaction import find_account_label, redact
-from spendnudge.domain.review import SAME_PAYMENT, SELF_TRANSFER, resolve, review_choices
-from spendnudge.domain.totals import Summary, budget_percent
+from spendnudge.domain.review import resolve, review_choices
+from spendnudge.domain.templates import (
+    ALREADY_ANSWERED,
+    CHOICE_LABELS,
+    NOT_OFFERED,
+    answer_text,
+    confirmation_text,
+    review_question,
+)
 from spendnudge.notify.base import Button, Buttons, Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.parsers.registry import parse_sms
@@ -136,35 +142,6 @@ def notify_transaction(notifier: Notifier, txn: sqlite3.Row) -> bool:
     return notifier.send(confirmation_text(txn))
 
 
-def _amount(txn: sqlite3.Row) -> str:
-    return format_rupees(abs(txn["amount_paise"]))
-
-
-def _merchant(txn: sqlite3.Row) -> str:
-    return txn["merchant_raw"] or "unknown merchant"
-
-
-def _category_head(txn: sqlite3.Row) -> str:
-    if txn["kind"] == Kind.REFUND:
-        return f"Refund {_amount(txn)} from {_merchant(txn)}"
-    return f"{_amount(txn)} at {_merchant(txn)}"
-
-
-def _label(category: str) -> str:
-    return category.replace("_", " ")
-
-
-def confirmation_text(txn: sqlite3.Row) -> str:
-    return f"{_category_head(txn)}: {_label(txn['category'])}" + (
-        " (guessed)" if txn["parse_method"] == "llm" else ""
-    )
-
-
-CHOICE_LABELS = {
-    **{c.value: _label(c.value).capitalize() for c in Category},
-    SELF_TRANSFER: "My own transfer",
-    SAME_PAYMENT: "Same payment",
-}
 REVIEW_CALLBACK_PREFIX = "r"
 
 
@@ -181,44 +158,9 @@ def parse_review_callback(data: str) -> tuple[int, str] | None:
 
 
 def review_prompt(txn: sqlite3.Row) -> tuple[str, Buttons]:
-    reason, kind = ReviewReason(txn["review_reason"]), Kind(txn["kind"])
-    if reason is ReviewReason.POSSIBLE_DUPLICATE:
-        text = (
-            f"{_amount(txn)} at {_merchant(txn)} may already be logged. "
-            "Same payment, or pick a category if it was a second one."
-        )
-    elif kind is Kind.REFUND:
-        text = f"Refund {_amount(txn)} from {_merchant(txn)}, what was it for?"
-    else:
-        text = f"{_amount(txn)} to {_merchant(txn)}, what was this?"
-    buttons = [Button(CHOICE_LABELS[c], review_callback(txn["id"], c)) for c in review_choices(reason, kind)]
-    return text, [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
-
-
-def summary_text(title: str, summary: Summary, *, budget_paise: int | None = None, with_budget: bool) -> str:
-    """'/today' shows the payment count; '/month' shows progress against the monthly budget."""
-    total = format_rupees(summary.total_paise)
-    if with_budget:
-        percent = budget_percent(summary.total_paise, budget_paise)
-        if percent is None:
-            head = f"{title}: {total}. No budget set: /budget 15000"
-        else:
-            head = f"{title}: {total} of {format_rupees(budget_paise)} budget ({percent}%)"
-    elif not (summary.payments or summary.unreviewed_count or summary.by_category):
-        head = f"{title}: nothing logged yet."
-    else:
-        plural = "" if summary.payments == 1 else "s"
-        head = f"{title}: {total} across {summary.payments} payment{plural}"
-    lines = [head]
-    lines += [f"{_label(category)} {format_rupees(paise)}" for category, paise in summary.by_category]
-    if summary.unreviewed_count:
-        waiting = f"{summary.unreviewed_count} waiting, /review"
-        lines.append(f"unreviewed {format_rupees(summary.unreviewed_paise)} ({waiting})")
-    return "\n".join(lines)
-
-
-ALREADY_ANSWERED = "Already answered."
-NOT_OFFERED = "That option is not available for this payment."
+    choices = review_choices(ReviewReason(txn["review_reason"]), Kind(txn["kind"]))
+    buttons = [Button(CHOICE_LABELS[c], review_callback(txn["id"], c)) for c in choices]
+    return review_question(txn), [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
 
 
 @dataclass(frozen=True)
@@ -249,11 +191,7 @@ def answer_review(conn: sqlite3.Connection, transaction_id: int, choice: str) ->
     if not applied:
         return ReviewAnswer(False, ALREADY_ANSWERED)
     logger.info("review answered", extra={"fields": {"transaction_id": transaction_id, "choice": choice}})
-    if choice == SELF_TRANSFER:
-        return ReviewAnswer(True, f"{_amount(txn)} to {_merchant(txn)}: your own transfer, not counted")
-    if choice == SAME_PAYMENT:
-        return ReviewAnswer(True, f"{_amount(txn)} at {_merchant(txn)}: same payment, removed from totals")
-    return ReviewAnswer(True, f"{_category_head(txn)}: {_label(choice)} (saved)")
+    return ReviewAnswer(True, answer_text(txn, choice))
 
 
 def _process(

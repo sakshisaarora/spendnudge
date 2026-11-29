@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from spendnudge.bot.handlers import NOTHING_TO_REVIEW, review_answer_handler, review_command_handler
-from spendnudge.pipeline import ALREADY_ANSWERED, NOT_OFFERED, ingest_sms, no_llm, process_message
+from spendnudge.domain.templates import ALREADY_ANSWERED, NOT_OFFERED
+from spendnudge.pipeline import ingest_sms, no_llm, process_message
 from spendnudge.storage.db import connect, init_db
 from tests.conftest import load_sms
 from tests.integration.test_chat_entries import SENT_AT, FakeMessage, send_chat
