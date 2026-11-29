@@ -24,5 +24,11 @@ def ist_month_bounds(utc_timestamp: str) -> tuple[str, str]:
     return _utc_range(start, end)
 
 
+def ist_month(utc_timestamp: str) -> str:
+    """'YYYY-MM' of the IST month, as used in budget alert keys."""
+    moment = datetime.strptime(utc_timestamp, TIMESTAMP_FORMAT).replace(tzinfo=UTC)
+    return moment.astimezone(IST).strftime("%Y-%m")
+
+
 def _utc_range(start: datetime, end: datetime) -> tuple[str, str]:
     return start.astimezone(UTC).strftime(TIMESTAMP_FORMAT), end.astimezone(UTC).strftime(TIMESTAMP_FORMAT)
