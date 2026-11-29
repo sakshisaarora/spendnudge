@@ -17,11 +17,11 @@ from telegram.ext import (
 from spendnudge.config import Settings
 from spendnudge.domain.ist import IST, TIMESTAMP_FORMAT, ist_day_bounds, ist_month_bounds
 from spendnudge.domain.money import format_rupees, to_paise
+from spendnudge.domain.templates import NOT_OFFERED, summary_text
 from spendnudge.domain.totals import summarize
 from spendnudge.notify.base import Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.pipeline import (
-    NOT_OFFERED,
     Categorizer,
     IngestResult,
     IngestStatus,
@@ -31,7 +31,6 @@ from spendnudge.pipeline import (
     notify_transaction,
     parse_review_callback,
     process_message,
-    summary_text,
 )
 from spendnudge.storage import repository as repo
 from spendnudge.storage.db import connect, format_utc, utc_now
