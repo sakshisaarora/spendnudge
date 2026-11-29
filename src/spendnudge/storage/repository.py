@@ -1,6 +1,8 @@
 import sqlite3
 from dataclasses import dataclass
 
+from spendnudge.domain.models import LlmCall
+
 
 @dataclass(frozen=True)
 class StoredMessage:
@@ -104,6 +106,27 @@ def insert_transaction(conn: sqlite3.Connection, values: dict[str, object]) -> i
     return conn.execute(
         f"INSERT INTO transactions ({columns}) VALUES ({placeholders}) RETURNING id", tuple(values.values())
     ).fetchone()["id"]
+
+
+def insert_llm_call(conn: sqlite3.Connection, message_id: int, call: LlmCall, now: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO llm_calls (message_id, model, attempt, input_tokens, output_tokens, cost_usd_micros,
+                               latency_ms, outcome, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            message_id,
+            call.model,
+            call.attempt,
+            call.input_tokens,
+            call.output_tokens,
+            call.cost_usd_micros,
+            call.latency_ms,
+            call.outcome,
+            now,
+        ),
+    )
 
 
 def upsert_alias(conn: sqlite3.Connection, merchant_norm: str, category: str, source: str, now: str) -> None:

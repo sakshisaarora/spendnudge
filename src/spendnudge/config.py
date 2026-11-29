@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     telegram_chat_id: int | None = None
     llm_api_key: SecretStr | None = None
     llm_model: str = "gemini-3.5-flash-lite"
+    llm_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Free tier by default; set the paid per-million-token prices to log real cost.
+    llm_price_input_usd_per_m: float = Field(default=0.0, ge=0)
+    llm_price_output_usd_per_m: float = Field(default=0.0, ge=0)
 
     own_names: list[str] = Field(default_factory=list)
     own_vpas: list[str] = Field(default_factory=list)

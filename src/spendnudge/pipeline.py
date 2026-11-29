@@ -15,7 +15,7 @@ from spendnudge.domain.classify import (
 from spendnudge.domain.dedupe import message_hmac
 from spendnudge.domain.filters import FilterReason, classify_sms
 from spendnudge.domain.ist import ist_day_bounds
-from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, ReviewReason
+from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, LlmCall, ReviewReason
 from spendnudge.domain.redaction import find_account_label, redact
 from spendnudge.parsers.registry import parse_sms
 from spendnudge.storage import repository as repo
@@ -133,6 +133,7 @@ def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, cate
     category: str | None = None
     parse_method = "regex"
     cache_llm_alias = False
+    llm_calls: tuple[LlmCall, ...] = ()
     if kind in COUNTED_KINDS and merchant_norm:
         category = repo.find_alias(conn, merchant_norm)
         # A remembered answer is how a person-to-person payee stops being asked about.
@@ -140,6 +141,7 @@ def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, cate
             reason = None
         if category is None and reason is None:
             result = categorizer(parsed.merchant)
+            llm_calls = result.calls
             if result.category is Category.OTHER:
                 reason = ReviewReason.LLM_OTHER
             elif result.category is not None:
@@ -175,8 +177,11 @@ def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, cate
                 "occurred_at": occurred_at,
             },
         )
+        now = utc_now()
+        for call in llm_calls:
+            repo.insert_llm_call(conn, message_id, call, now)
         if cache_llm_alias:
-            repo.upsert_alias(conn, merchant_norm, category, "llm", utc_now())
+            repo.upsert_alias(conn, merchant_norm, category, "llm", now)
         repo.set_message_status(conn, message_id, "processed")
     logger.info(
         "message processed",
