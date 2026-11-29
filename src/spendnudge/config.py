@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     llm_price_input_usd_per_m: float = Field(default=0.0, ge=0)
     llm_price_output_usd_per_m: float = Field(default=0.0, ge=0)
 
+    large_spend_rupees: int = Field(default=1000, gt=0)
+    late_night_start_hour: int = Field(default=23, ge=0, le=23)
+    late_night_end_hour: int = Field(default=4, ge=0, le=23)
+
     own_names: list[str] = Field(default_factory=list)
     own_vpas: list[str] = Field(default_factory=list)
     # Last-4 digits -> label (e.g. {"1234": "hdfc_savings"}); digits live only in .env, never in the DB.

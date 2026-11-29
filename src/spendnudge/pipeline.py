@@ -14,18 +14,21 @@ from spendnudge.domain.classify import (
 )
 from spendnudge.domain.dedupe import message_hmac
 from spendnudge.domain.filters import FilterReason, classify_sms
-from spendnudge.domain.ist import ist_day_bounds
+from spendnudge.domain.ist import ist_day_bounds, ist_month, ist_month_bounds
 from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, LlmCall, ReviewReason
 from spendnudge.domain.redaction import find_account_label, redact
 from spendnudge.domain.review import resolve, review_choices
+from spendnudge.domain.rules import RuleConfig, RuleInput, evaluate
 from spendnudge.domain.templates import (
     ALREADY_ANSWERED,
     CHOICE_LABELS,
     NOT_OFFERED,
+    alert_text,
     answer_text,
     confirmation_text,
     review_question,
 )
+from spendnudge.domain.totals import food_orders, summarize
 from spendnudge.notify.base import Button, Buttons, Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.parsers.registry import parse_sms
@@ -118,22 +121,102 @@ def ingest_chat(
 def process_message(
     db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer, notifier: Notifier
 ) -> None:
-    """Background step: stored message -> transaction -> confirmation or review question.
+    """Background step: stored message -> transaction -> confirmation or review question -> alerts.
 
     Never raises; failures are recorded on the message.
     """
     conn = connect(db_path)
     try:
-        transaction_id = _process(conn, message_id, settings, categorizer)
-        txn = repo.get_transaction(conn, transaction_id) if transaction_id else None
-    except Exception as exc:
-        logger.exception("processing failed", extra={"fields": {"message_id": message_id}})
-        repo.mark_message_failed(conn, message_id, type(exc).__name__)
-        return
+        try:
+            transaction_id = _process(conn, message_id, settings, categorizer)
+        except Exception as exc:
+            logger.exception("processing failed", extra={"fields": {"message_id": message_id}})
+            repo.mark_message_failed(conn, message_id, type(exc).__name__)
+            return
+        if transaction_id is None:
+            return
+        notify_transaction(notifier, repo.get_transaction(conn, transaction_id))
+        alert_ids = raise_alerts_safely(conn, transaction_id, settings)
+        deliver_alerts(conn, notifier, alert_ids)
     finally:
         conn.close()
-    if txn is not None:
-        notify_transaction(notifier, txn)
+
+
+def rule_config(settings: Settings) -> RuleConfig:
+    return RuleConfig(
+        large_spend_paise=settings.large_spend_rupees * 100,
+        late_night_start_hour=settings.late_night_start_hour,
+        late_night_end_hour=settings.late_night_end_hour,
+    )
+
+
+def raise_alerts(conn: sqlite3.Connection, transaction_id: int, settings: Settings, now: str) -> list[int]:
+    """Run the rules for one transaction and store any new alerts as pending; returns their ids."""
+    txn = repo.get_transaction(conn, transaction_id)
+    day_start, day_end = ist_day_bounds(txn["occurred_at"])
+    month_start, month_end = ist_month_bounds(txn["occurred_at"])
+    preferences = repo.get_settings(conn)
+    facts = RuleInput(
+        transaction_id=transaction_id,
+        amount_paise=txn["amount_paise"],
+        kind=Kind(txn["kind"]),
+        category=txn["category"],
+        status=txn["status"],
+        review_reason=txn["review_reason"],
+        merchant=txn["merchant_raw"],
+        occurred_at=txn["occurred_at"],
+        now=now,
+        month_spent_paise=summarize(repo.spend_rows(conn, month_start, month_end)).total_paise,
+        budget_paise=preferences["monthly_budget_paise"],
+        food_orders_today=food_orders(repo.spend_rows(conn, day_start, day_end)),
+        sent_thresholds=repo.created_budget_thresholds(conn, ist_month(txn["occurred_at"])),
+    )
+    candidates = evaluate(facts, rule_config(settings))
+    if not candidates:
+        return []
+    roast = bool(preferences["roast_mode"])
+    with conn:
+        ids = [
+            repo.insert_alert(
+                conn,
+                key=c.key,
+                rule=c.rule.value,
+                transaction_id=transaction_id,
+                body=alert_text(c, facts, roast=roast),
+                now=now,
+            )
+            for c in candidates
+        ]
+    return [alert_id for alert_id in ids if alert_id is not None]
+
+
+def raise_alerts_safely(conn: sqlite3.Connection, transaction_id: int, settings: Settings) -> list[int]:
+    """The transaction is already stored; a rules bug must not mark the message as failed."""
+    try:
+        return raise_alerts(conn, transaction_id, settings, utc_now())
+    except Exception:
+        logger.exception("alert rules failed", extra={"fields": {"transaction_id": transaction_id}})
+        return []
+
+
+def deliver_alerts(conn: sqlite3.Connection, notifier: Notifier, alert_ids: list[int]) -> int:
+    """Send pending alerts and mark them sent; a failed send stays pending for the resend sweep."""
+    delivered = 0
+    for alert_id in alert_ids:
+        alert = repo.get_alert(conn, alert_id)
+        if alert is None or alert["status"] != "pending":
+            continue
+        # Outside any DB transaction: a slow Telegram call must not hold the write lock.
+        sent = notifier.send(alert["body"])
+        with conn:
+            if sent:
+                repo.mark_alert_sent(conn, alert_id, utc_now())
+            else:
+                repo.record_alert_failure(conn, alert_id)
+        delivered += sent
+        fields = {"alert_id": alert_id, "rule": alert["rule"], "sent": sent}
+        logger.info("alert delivery", extra={"fields": fields})
+    return delivered
 
 
 def notify_transaction(notifier: Notifier, txn: sqlite3.Row) -> bool:
@@ -167,10 +250,17 @@ def review_prompt(txn: sqlite3.Row) -> tuple[str, Buttons]:
 class ReviewAnswer:
     applied: bool
     text: str
+    alert_ids: tuple[int, ...] = ()
 
 
-def answer_review(conn: sqlite3.Connection, transaction_id: int, choice: str) -> ReviewAnswer:
-    """Apply a review button tap; repeated, stale or forged taps change nothing."""
+def answer_review(
+    conn: sqlite3.Connection, transaction_id: int, choice: str, settings: Settings
+) -> ReviewAnswer:
+    """Apply a review button tap; repeated, stale or forged taps change nothing.
+
+    Rules run again on the answered transaction: a category can make it a second food order, and a
+    person-to-person payment answered as spending was deferred until now.
+    """
     txn = repo.get_transaction(conn, transaction_id)
     if txn is None or txn["status"] != "needs_review":
         return ReviewAnswer(False, ALREADY_ANSWERED)
@@ -191,7 +281,8 @@ def answer_review(conn: sqlite3.Connection, transaction_id: int, choice: str) ->
     if not applied:
         return ReviewAnswer(False, ALREADY_ANSWERED)
     logger.info("review answered", extra={"fields": {"transaction_id": transaction_id, "choice": choice}})
-    return ReviewAnswer(True, answer_text(txn, choice))
+    alert_ids = raise_alerts_safely(conn, transaction_id, settings)
+    return ReviewAnswer(True, answer_text(txn, choice), tuple(alert_ids))
 
 
 def _process(
