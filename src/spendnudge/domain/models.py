@@ -40,11 +40,25 @@ class Category(StrEnum):
 
 
 @dataclass(frozen=True)
+class LlmCall:
+    """One HTTP attempt to the LLM; tokens and cost are None when the attempt got no usable reply."""
+
+    model: str
+    attempt: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cost_usd_micros: int | None
+    latency_ms: int
+    outcome: str
+
+
+@dataclass(frozen=True)
 class CategoryResult:
-    """What a categorizer returns: a category, or why it could not give one."""
+    """What a categorizer returns: a category, or why it could not give one, plus the attempts it made."""
 
     category: Category | None
     failure: ReviewReason | None
+    calls: tuple[LlmCall, ...] = ()
 
 
 @dataclass(frozen=True)

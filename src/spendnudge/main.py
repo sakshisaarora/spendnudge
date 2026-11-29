@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from spendnudge.config import Settings
 from spendnudge.jobs.retry_sweep import sweep_messages
+from spendnudge.llm.client import GeminiCategorizer
 from spendnudge.pipeline import Categorizer, IngestResult, IngestStatus, ingest_sms, no_llm, process_message
 from spendnudge.storage.db import connect, init_db, utc_now
 
@@ -42,8 +43,21 @@ def configure_logging() -> None:
     root.setLevel(logging.INFO)
 
 
-def create_app(settings: Settings | None = None, categorizer: Categorizer = no_llm) -> FastAPI:
+def default_categorizer(settings: Settings) -> Categorizer:
+    if settings.llm_api_key is None:
+        return no_llm
+    return GeminiCategorizer(
+        api_key=settings.llm_api_key.get_secret_value(),
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+        price_input_usd_per_m=settings.llm_price_input_usd_per_m,
+        price_output_usd_per_m=settings.llm_price_output_usd_per_m,
+    )
+
+
+def create_app(settings: Settings | None = None, categorizer: Categorizer | None = None) -> FastAPI:
     settings = settings or Settings()
+    categorizer = categorizer or default_categorizer(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -64,9 +78,12 @@ def create_app(settings: Settings | None = None, categorizer: Categorizer = no_l
             yield
         finally:
             scheduler.shutdown(wait=False)
+            if isinstance(categorizer, GeminiCategorizer):
+                categorizer.close()
 
     app = FastAPI(title="spendnudge", lifespan=lifespan)
     app.state.settings = settings
+    app.state.categorizer = categorizer
 
     @app.get("/health")
     def health() -> JSONResponse:
