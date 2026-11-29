@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     large_spend_rupees: int = Field(default=1000, gt=0)
     late_night_start_hour: int = Field(default=23, ge=0, le=23)
     late_night_end_hour: int = Field(default=4, ge=0, le=23)
+    # IST hour; before the late-night window so the report can still nudge.
+    daily_report_hour: int = Field(default=22, ge=0, le=23)
 
     own_names: list[str] = Field(default_factory=list)
     own_vpas: list[str] = Field(default_factory=list)
