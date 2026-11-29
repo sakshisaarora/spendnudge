@@ -14,6 +14,7 @@ from telegram.ext import Application
 
 from spendnudge.bot.handlers import build_bot
 from spendnudge.config import Settings
+from spendnudge.jobs.daily_report import MISFIRE_GRACE_SECONDS, report_time_utc, send_daily_report
 from spendnudge.jobs.retry_sweep import resend_alerts, sweep_messages
 from spendnudge.llm.client import GeminiCategorizer
 from spendnudge.notify.base import LogNotifier, Notifier
@@ -112,6 +113,16 @@ def create_app(
             sweep_messages, "interval", minutes=1, args=[settings, categorizer, notifier], id="retry_sweep"
         )
         scheduler.add_job(resend_alerts, "interval", minutes=1, args=[settings, notifier], id="alert_resend")
+        report_hour, report_minute = report_time_utc(settings.daily_report_hour)
+        scheduler.add_job(
+            send_daily_report,
+            "cron",
+            hour=report_hour,
+            minute=report_minute,
+            args=[settings, notifier],
+            id="daily_report",
+            misfire_grace_time=MISFIRE_GRACE_SECONDS,
+        )
         scheduler.start()
         app.state.scheduler = scheduler
         bot = await start_bot(settings, categorizer, notifier) if telegram_configured(settings) else None

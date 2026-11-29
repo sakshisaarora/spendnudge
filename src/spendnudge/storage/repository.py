@@ -186,6 +186,10 @@ def spend_rows(conn: sqlite3.Connection, start_utc: str, end_utc: str) -> list[S
     return [SpendRow(r["amount_paise"], r["kind"], r["category"], r["status"]) for r in rows]
 
 
+def count_open_reviews(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM transactions WHERE status = 'needs_review'").fetchone()[0]
+
+
 def get_settings(conn: sqlite3.Connection) -> sqlite3.Row:
     return conn.execute("SELECT monthly_budget_paise, roast_mode FROM settings WHERE id = 1").fetchone()
 
