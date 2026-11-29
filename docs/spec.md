@@ -1,6 +1,6 @@
 # spec.md
 
-Turns `intent.md` into decisions. Where `intent.md` lists options, this file picks one.
+Turns `intent.md` into decisions. Where `intent.md` lists options, this file picks one. Sections describe v1 behaviour; parts designed but deferred are listed in section 17.
 
 ## 1. Scope
 One user. Captures payment SMS (ICICI, HDFC, plus a generic fallback) and chat entries, stores categorized transactions, sends rule-based nudges and a daily report on Telegram. Runs locally; phone forwarding goes through an iOS Shortcut and an ngrok static domain. A simulator covers tests, demos and offline periods.
@@ -11,72 +11,97 @@ Out of scope: WhatsApp, Gmail, scraping, screenshots, web dashboard, nutrition, 
 Python 3.11+, FastAPI, SQLite (WAL), APScheduler, python-telegram-bot (long polling), pytest, ruff. LLM: `gemini-3.5-flash-lite` (pinned) behind a thin client; Ollama optional offline fallback. No agent framework.
 
 ## 3. Ingestion
-1. `POST /sms` with header `X-Webhook-Secret`. Missing or wrong secret: 401. Empty body: 400.
-2. **Filter before storage.** OTPs, promotional messages and non-spend credits (salary, interest) are dropped and not stored. Only debits and refunds/reversals continue.
-3. **Redact.** Balances and account/card numbers are removed before the raw text is stored.
-4. **Raw store.** The redacted text goes into an immutable raw message table with receive time (UTC) and a hash of the normalized text.
-5. **Parse.** The parser registry tries ICICI, then HDFC, then generic. The parser extracts amount (integer paise), direction, merchant string, reference number if present and the parser name. Amount and direction always come from regex, never the LLM.
-6. **Resolve merchant.** Alias table first. Unknown merchants go to the LLM (merchant string only, category enum, temperature 0). The result is cached in the alias table as `llm`; a user correction overrides it as `user`.
-7. **Store transaction** with `source` (sms | chat), `parse_method` (regex | llm | user), `confidence`, `status` (confirmed | needs_review | rejected), `parser`, linked raw message id.
-8. **Evaluate rules and notify.**
+1. `POST /sms`, `text/plain` body up to 2 KB, header `X-Webhook-Secret`. 401 missing/wrong secret; 400 empty body; 413 too large. 200 `{"status": "duplicate", "message_id": n}` when the same text already arrived; otherwise 202 `{"status": "received" | "filtered", "message_id": n}`.
+2. **In memory, before anything is written:** compute the dedupe hash (section 6) from the original text; detect OTP/promo; map account/card digits to own-account labels from config.
+3. **Redact** account/card numbers, balances and OTP codes, replaced by tokens (`[ACCT]`, `[BAL]`, `[CODE]`) so the text still parses.
+4. **Store the redacted message** (immutable) with `received_at` (UTC), dedupe hash, account label and status: `filtered` with reason `otp` | `promo` (kept only to measure filter precision; never becomes a transaction), or `received`.
+5. **Reply and continue in the background.** Status moves to `processed` or `failed`; the scheduler retries failed or stuck messages.
+6. **Parse** the redacted text: the registry tries ICICI, then HDFC, then generic, extracting amount (integer paise), direction, merchant, reference number and parser name. Amount and direction always come from regex, never the LLM.
+7. **Classify kind** (section 4).
+8. **Resolve category** for `spend` and `refund`: alias table first, LLM for unknown merchants (merchant string only, category enum, temperature 0). The result is cached as `llm`; a user correction overrides it as `user`.
+9. **Store the transaction**, one per message, with `source` (sms | chat), `kind`, `parse_method` (regex | llm | user), `confidence`, `status` (confirmed | needs_review | rejected), `parser`, `account_label`, message id.
+10. **Evaluate rules and notify** (section 8).
 
-Chat entries ("spent 3000 on Zomato") enter at step 5 with `source = chat`.
+Chat entries ("spent 3000 on Zomato") enter at step 6 with `source = chat`.
 
-## 4. Categories
-`food_delivery`, `eating_out`, `groceries`, `shopping`, `transport`, `bills`, `entertainment`, `other`, `card_bill_payment`, `self_transfer`.
+## 4. Kinds and categories
+Kind, for every debit and credit, decided at classification time:
 
-`card_bill_payment` and `self_transfer` are recorded but excluded from totals, budgets, alerts and reports. Self-transfer is matched against the user's own names/VPAs in config.
+| Kind | v1 rule |
+|---|---|
+| `self_transfer` | Debit to, or credit from, an own name/VPA in config |
+| `card_bill_payment` | Matches card-bill patterns ("credit card", "CC payment") or an own card label |
+| `refund` | Credit with refund/reversal wording |
+| `income` | Any other credit |
+| `spend` | Any other debit |
+
+Only `spend` minus `refund` counts toward totals, budgets, alerts and reports; the other kinds are recorded for audit.
+
+Category, for `spend` and `refund` only: `food_delivery`, `eating_out`, `groceries`, `shopping`, `transport`, `bills`, `entertainment`, `other`.
 
 ## 5. Confidence and review
-Confidence is set by the path taken, not by the model's own score (the model reports high confidence even when wrong).
+Confidence is a label derived from the path taken, not the model's own score (the model reports high confidence even when wrong).
 
 | Path | Confidence | Status |
 |---|---|---|
-| Bank parser + known alias | 0.95 | confirmed |
-| Bank parser + LLM category (not `other`) | 0.70 | confirmed, shown as "guessed" |
-| User answer | 1.00 | confirmed |
-| Any review trigger below | as above | needs_review |
+| Bank parser + known alias, or user answer | high | confirmed |
+| Bank parser + LLM category (not `other`) | medium | confirmed, shown as "guessed" |
+| Any review trigger below | low | needs_review |
 
-Review triggers (deterministic): only the generic parser matched; merchant missing; person-to-person UPI; LLM returned `other`, timed out, or gave invalid output after bounded retries; near-duplicate (section 6).
+Review triggers (deterministic): only the generic parser matched; merchant missing; person-to-person UPI debit not to an own name/VPA; LLM returned `other`, was unavailable, or gave invalid output; near-duplicate (section 6).
 
-Review flow: the bot asks "Rs 899 to XYZ, what was this?" with category buttons. The answer updates the transaction and the alias table, so the same merchant is automatic next time.
+Review flow: the bot asks "Rs 899 to XYZ, what was this?" with category buttons, plus "my own transfer" for person-to-person debits. The answer updates the transaction and the alias table, so the same merchant is automatic next time.
 
-`needs_review` amounts count toward totals and alerts, because the amount is reliable even when the category is not. They appear as "unreviewed" until answered.
+`needs_review` amounts count toward totals and budgets, because the amount is reliable even when the category is not. They appear as "unreviewed" until answered.
 
 ## 6. Dedupe
 | Tier | Key | Action |
 |---|---|---|
-| Exact | Hash of normalized SMS text (unique) | Drop silently |
+| Exact | HMAC-SHA256 of the normalized original text (unique) | Drop silently |
 | Reference | UPI/bank reference number (unique when present) | Drop silently |
-| Near-duplicate | Same amount + direction + merchant within 2 min of receive time, or SMS vs chat entry with the same amount on the same IST day | Store as `needs_review`, ask "keep both?" |
+| Near-duplicate | SMS vs chat entry, see below | Store as `needs_review`, ask "keep both?" |
+
+The exact hash is computed in memory before redaction, keyed with `DEDUPE_HMAC_KEY` from `.env`. Hashing the redacted text would collapse two real same-amount payments whose only difference is a redacted field; the key stops anyone with the database from confirming a guessed SMS by hashing it.
+
+Near-duplicate (v1): a chat entry and an SMS transaction match when `amount_paise` and `direction` are equal and they fall on the same IST date. Nothing is merged automatically: the newer row is stored with `review_reason = possible_duplicate` and `duplicate_of = <earlier id>`, and both count until answered. "Same payment" marks the newer row `rejected` (removed from totals); "two payments" marks it `confirmed`.
 
 Certain duplicates are dropped; probable ones are asked about, never merged on a guess.
 
 ## 7. Refunds
-A refund/reversal SMS is stored as a negative-amount transaction. It is linked to the original when amount and merchant match within 30 days; otherwise it stays unlinked and still reduces that category's total.
+A refund/reversal is stored as kind `refund` with a negative amount. In v1 it is not linked to the original payment; it reduces its category's total.
 
 ## 8. Rules and alerts
-All rules are deterministic code. The LLM only words the message, with a template fallback.
+All rules are deterministic code.
 
 - Monthly budget thresholds: 50%, 80%, 100%.
 - Second `food_delivery` order in the same IST day.
 - Late-night order: 23:00 to 04:00 IST.
 - Single spend of Rs 1000 or more.
 
-Each alert has a unique key (rule + period + threshold) in a sent-alerts log, so it fires at most once. The alert is logged as pending before sending and marked sent after Telegram confirms. A failed send is retried; the unique key prevents a double send.
+**When rules run.** After a transaction is stored, and again whenever its category or kind changes (review answer or correction). Re-runs are safe because of alert keys. Alerts already sent are never retracted.
 
-Budget unset: no budget alerts, and the report says "no budget set". Budget changed mid-month: thresholds are re-checked against the new amount; thresholds already sent this month are not resent.
+**When a real-time alert is allowed.**
+- Deferred while the transaction is a person-to-person debit awaiting review, because it may turn out to be a self-transfer. Rules re-run when the review is answered.
+- Suppressed when processing happens more than 60 min after `received_at` (a stale nudge is noise); the transaction still appears in the daily report. A budget threshold skipped this way fires on the next on-time transaction, since its alert key was never created.
+
+**Delivery.** Each alert has a unique key (rule + period + threshold), so a rule creates it at most once. Delivery is **at least once**: the alert is logged as pending, sent, then marked sent, and the scheduler resends pending alerts. A crash after Telegram accepts but before "mark sent" can deliver it twice, because Telegram has no idempotency key. That is acceptable: a repeated nudge is a minor annoyance, a missed budget warning defeats the product.
+
+Budget unset: no budget alerts, and the report says "no budget set". Budget changed mid-month: the new amount applies from the next check; thresholds already sent this month are not resent.
+
+Message wording uses templates (gentle or roast).
 
 ## 9. Daily report
 Sent at 22:00 IST (before the late-night window, so it can still nudge). Contents: today's total, top categories, month-to-date vs budget, count of items awaiting review. Roast mode is opt-in (`/roast on|off`, default off), playful, never about body or health.
 
 ## 10. Time and money
-Money is integer paise. Timestamps are stored in UTC; "today", "month" and "late night" are computed in Asia/Kolkata. A payment at 23:58 IST belongs to that IST day.
+Money is integer paise. Timestamps are stored in UTC; "today", "month" and "late night" are computed in Asia/Kolkata. Rules use `received_at`, not processing time, so a retried message keeps its original IST day; a payment received at 23:58 IST belongs to that day. Chat entries use the Telegram message date.
 
 ## 11. LLM usage
 - Input: merchant string only. Never full SMS, amounts, balances or account numbers.
 - Output validated against a JSON schema with a category enum.
-- Timeout, bounded retries with backoff (the free tier returns 429 under bursts). If retries run out, the transaction goes to review; it is never lost and never guessed.
+- Transient failures (429, 5xx, timeout, connection error): up to 3 retries with exponential backoff; if exhausted, `needs_review` with reason `llm_unavailable` and the user is asked.
+- Invalid output (fails the schema or category outside the enum): not retried, since temperature 0 would repeat it; `needs_review` with reason `llm_invalid`.
+- Either way the transaction is stored; it is never lost and never guessed.
 - Every call is logged: model, tokens, cost, latency, outcome.
 - SMS and chat text are untrusted. The merchant string is passed as data, not as instructions; the enum output limits what an injected message can achieve.
 
@@ -84,26 +109,43 @@ Money is integer paise. Timestamps are stored in UTC; "today", "month" and "late
 Long polling. Notifier behind an interface. Commands: `/budget <amount>`, `/today`, `/month`, `/roast on|off`. Category buttons for review. Only the configured chat id is answered.
 
 ## 13. Evaluation
-Eval set of 30+ anonymized and synthetic messages with expected fields. One command reports parse accuracy, category accuracy, review rate and cost per message, broken down by parser. Calls are throttled to stay under the rate limit.
+Eval set of 30+ anonymized and synthetic messages with expected fields, including OTP/promo look-alikes that are real payments. One command reports filter precision and recall, parse accuracy, kind accuracy, category accuracy, review rate and cost per message, broken down by parser. Calls are throttled to stay under the rate limit.
 
 ## 14. Deployment
 Local process plus ngrok static domain. A cloud deploy is optional and the first thing cut.
 
 ## 15. Cut order
-Deploy, Docker/CI, per-category budgets, Zomato email enrichment, nutrition, LLM wording for roast (templates stay).
+Deploy, Docker/CI, per-category budgets, Zomato email enrichment, nutrition, then the deferred items in section 17.
 Never cut: dedupe, review flow, failure handling, eval number.
 
 ## 16. Failure modes covered
 | Failure | Handling |
 |---|---|
 | Duplicate SMS, or SMS plus chat | Section 6 |
-| OTP/promo reaches webhook | Filtered before storage |
-| Unparseable bank format | Generic parser, review; raw kept for re-parse |
-| Unknown merchant | LLM with fixed confidence, or review |
-| LLM timeout or invalid JSON | Retries, then review |
+| OTP/promo reaches webhook | Stored redacted as `filtered` with reason; never a transaction |
+| Unparseable bank format | Generic parser, review; redacted message kept for re-parse |
+| Unknown merchant | LLM (medium confidence), or review |
+| LLM 429 or timeout | Backoff retries, then review |
+| LLM invalid JSON | Straight to review |
+| Crash during background processing | Message stays `received`/`failed`; sweep retries; one transaction per message |
 | Missing/wrong webhook secret | 401 |
-| Empty body | 400 |
-| Refund/reversal | Linked negative (section 7) |
+| Empty or oversized body | 400 / 413 |
+| Refund/reversal | `refund` kind, negative amount (section 7) |
+| Card bill or self-transfer | Excluded kinds (section 4) |
+| Person-to-person debit that may be a self-transfer | Review with "my own transfer"; alerts deferred until answered |
+| Message processed long after arrival | No real-time alert after 60 min; daily report |
 | Budget unset or changed | Section 8 |
-| Telegram send failure | Pending log, retry, unique key |
+| Telegram send failure | Pending log, resend sweep, unique key |
 | 23:58 IST order | IST bucketing (section 10) |
+
+## 17. v1 simplifications (designed, deferred)
+Each item has a design; v1 ships the simpler rule shown. Built only if time remains, in this order.
+
+| Deferred design | v1 instead |
+|---|---|
+| Self-transfer pairing: debit and credit of the same amount within 10 min, both on own-account labels | Own name/VPA list at classification; "my own transfer" review button |
+| Refund linking to the original payment (amount + merchant within 30 days) | Unlinked negative in the category |
+| Near-duplicate between SMS messages (same amount, direction, merchant within 120 s) | Exact hash and reference number for SMS; near-duplicate only SMS vs chat |
+| Hourly job retrying `llm_unavailable` categorization | Stays in review; the user answers |
+| Immediate threshold re-check when the budget changes | New budget applies from the next check |
+| LLM wording for roast and gentle messages | Templates |
