@@ -6,6 +6,7 @@ from telegram import Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -15,13 +16,26 @@ from telegram.ext import (
 from spendnudge.config import Settings
 from spendnudge.notify.base import Notifier
 from spendnudge.parsers.chat import parse_chat
-from spendnudge.pipeline import Categorizer, IngestResult, IngestStatus, ingest_chat, process_message
+from spendnudge.pipeline import (
+    NOT_OFFERED,
+    Categorizer,
+    IngestResult,
+    IngestStatus,
+    ReviewAnswer,
+    answer_review,
+    ingest_chat,
+    notify_transaction,
+    parse_review_callback,
+    process_message,
+)
 from spendnudge.storage.db import connect, format_utc
+from spendnudge.storage.repository import oldest_review
 
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = "spendnudge is running. Log a cash spend with: spent 250 on chai"
 CHAT_HINT = "Try: spent 250 on chai"
+NOTHING_TO_REVIEW = "Nothing to review."
 
 Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]
 
@@ -73,6 +87,56 @@ def chat_entry_handler(settings: Settings, categorizer: Categorizer, notifier: N
     return handle
 
 
+def review_answer_handler(settings: Settings) -> Handler:
+    """A review button tap: apply it once, then replace the question with the answer."""
+
+    def apply(transaction_id: int, choice: str) -> ReviewAnswer:
+        conn = connect(settings.db_path)
+        try:
+            return answer_review(conn, transaction_id, choice)
+        finally:
+            conn.close()
+
+    async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        # Callback queries are not covered by the message filter, so check the chat here.
+        if update.effective_chat is None or update.effective_chat.id != settings.telegram_chat_id:
+            logger.warning("telegram callback from another chat ignored")
+            await query.answer()
+            return
+        decoded = parse_review_callback(query.data or "")
+        if decoded is None:
+            await query.answer(NOT_OFFERED)
+            return
+        answer = await asyncio.to_thread(apply, *decoded)
+        await query.answer(answer.text if not answer.applied else None)
+        if answer.applied:
+            await query.edit_message_text(answer.text)
+
+    return handle
+
+
+def review_command_handler(settings: Settings, notifier: Notifier) -> Handler:
+    """/review re-asks the oldest unanswered payment, for a question lost or scrolled away."""
+
+    def ask() -> bool:
+        conn = connect(settings.db_path)
+        try:
+            txn = oldest_review(conn)
+        finally:
+            conn.close()
+        if txn is None:
+            return False
+        notify_transaction(notifier, txn)
+        return True
+
+    async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await asyncio.to_thread(ask):
+            await update.effective_message.reply_text(NOTHING_TO_REVIEW)
+
+    return handle
+
+
 def build_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) -> Application:
     """Bot that answers only the owner's chat; updates from any other chat are logged and dropped."""
     # Scheduling is done by our own APScheduler; the library's job queue would be a second scheduler.
@@ -80,6 +144,8 @@ def build_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) 
     owner = owner_filter(settings.telegram_chat_id)
     app.add_handler(MessageHandler(~owner, ignore_stranger), group=-1)
     app.add_handler(CommandHandler("start", start, filters=owner))
+    app.add_handler(CommandHandler("review", review_command_handler(settings, notifier), filters=owner))
+    app.add_handler(CallbackQueryHandler(review_answer_handler(settings)))
     app.add_handler(
         MessageHandler(
             owner & filters.TEXT & ~filters.COMMAND, chat_entry_handler(settings, categorizer, notifier)

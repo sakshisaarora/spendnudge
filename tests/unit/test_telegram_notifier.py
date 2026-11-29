@@ -8,7 +8,7 @@ from telegram import Update
 
 from spendnudge.bot.handlers import build_bot, owner_filter
 from spendnudge.main import configure_logging
-from spendnudge.notify.base import LogNotifier
+from spendnudge.notify.base import Button, LogNotifier
 from spendnudge.notify.telegram import TelegramNotifier
 from spendnudge.pipeline import no_llm
 
@@ -45,6 +45,21 @@ def test_send_posts_text_to_the_owner_chat():
     assert request.url.path == f"/bot{TOKEN}/sendMessage"
     assert json.loads(request.content) == {"chat_id": 42, "text": "Rs 412 at ZOMATO"}
     assert waits == []
+
+
+def test_buttons_are_sent_as_an_inline_keyboard():
+    script = Script(OK)
+    notifier, _ = make(script)
+    notifier.send("what was this?", [[Button("Groceries", "r:1:groceries"), Button("Other", "r:1:other")]])
+    [request] = script.requests
+    assert json.loads(request.content)["reply_markup"] == {
+        "inline_keyboard": [
+            [
+                {"text": "Groceries", "callback_data": "r:1:groceries"},
+                {"text": "Other", "callback_data": "r:1:other"},
+            ]
+        ]
+    }
 
 
 def test_rate_limit_waits_for_retry_after_then_sends():

@@ -4,6 +4,8 @@ from collections.abc import Callable
 
 import httpx
 
+from spendnudge.notify.base import Buttons
+
 logger = logging.getLogger(__name__)
 
 TELEGRAM_API = "https://api.telegram.org"
@@ -37,8 +39,14 @@ class TelegramNotifier:
     def close(self) -> None:
         self._client.close()
 
-    def send(self, text: str) -> bool:
-        payload = {"chat_id": self._chat_id, "text": text}
+    def send(self, text: str, buttons: Buttons = ()) -> bool:
+        payload: dict[str, object] = {"chat_id": self._chat_id, "text": text}
+        if buttons:
+            payload["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": b.label, "callback_data": b.data} for b in row] for row in buttons
+                ]
+            }
         outcome = "error"
         for attempt in range(1, MAX_RETRIES + 2):
             try:

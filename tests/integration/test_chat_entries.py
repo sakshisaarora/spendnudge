@@ -64,7 +64,7 @@ def test_chat_entry_becomes_a_transaction_and_is_confirmed(settings, db, notifie
     assert (txn["merchant_raw"], txn["merchant_norm"]) == ("chai", "chai")
     assert txn["occurred_at"] == "2026-11-28T10:30:05Z"
     assert (txn["status"], txn["review_reason"]) == ("needs_review", "llm_unavailable")
-    assert notifier.sent == ["Rs 250 to chai: unreviewed"]
+    assert notifier.sent == ["Rs 250 to chai, what was this?"]
     assert message.replies == []
 
 
