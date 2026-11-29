@@ -97,7 +97,7 @@ def create_app(
         app.state.scheduler = scheduler
         bot = None
         if telegram_configured(settings):
-            bot = build_bot(settings.telegram_bot_token.get_secret_value(), settings.telegram_chat_id)
+            bot = build_bot(settings, categorizer, notifier)
             await bot.initialize()
             await bot.start()
             await bot.updater.start_polling(allowed_updates=["message", "callback_query"])
