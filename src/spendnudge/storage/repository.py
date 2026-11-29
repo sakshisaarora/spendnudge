@@ -142,6 +142,39 @@ def upsert_alias(conn: sqlite3.Connection, merchant_norm: str, category: str, so
     )
 
 
+def get_transaction(conn: sqlite3.Connection, transaction_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM transactions WHERE id = ?", (transaction_id,)).fetchone()
+
+
+def oldest_review(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM transactions WHERE status = 'needs_review' ORDER BY occurred_at, id LIMIT 1"
+    ).fetchone()
+
+
+def apply_review_answer(
+    conn: sqlite3.Connection,
+    transaction_id: int,
+    *,
+    status: str,
+    kind: str,
+    category: str | None,
+    keeps_duplicate_link: bool,
+) -> bool:
+    """Record the owner's answer; False if the row is no longer awaiting review (a repeated or stale tap)."""
+    cursor = conn.execute(
+        """
+        UPDATE transactions
+        SET status = ?, kind = ?, category = ?, parse_method = 'user', confidence = 'high',
+            review_reason = CASE WHEN ? THEN review_reason END,
+            duplicate_of = CASE WHEN ? THEN duplicate_of END
+        WHERE id = ? AND status = 'needs_review'
+        """,
+        (status, kind, category, keeps_duplicate_link, keeps_duplicate_link, transaction_id),
+    )
+    return cursor.rowcount == 1
+
+
 def set_message_status(conn: sqlite3.Connection, message_id: int, status: str) -> None:
     conn.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
 

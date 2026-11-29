@@ -11,9 +11,11 @@ class FakeNotifier:
     def __init__(self, delivers: bool = True):
         self.delivers = delivers
         self.sent: list[str] = []
+        self.buttons: list = []
 
-    def send(self, text: str) -> bool:
+    def send(self, text: str, buttons=()) -> bool:
         self.sent.append(text)
+        self.buttons.append(buttons)
         return self.delivers
 
 
@@ -34,10 +36,24 @@ def food_delivery(merchant: str) -> CategoryResult:
     return CategoryResult(Category.FOOD_DELIVERY, None)
 
 
-def test_review_item_is_reported_as_unreviewed(settings):
+def test_review_item_is_asked_about_with_category_buttons(settings):
     notifier = FakeNotifier()
     post_all(settings, notifier, unavailable, "icici_upi_debit")
-    assert notifier.sent == ["Rs 412 to ZOMATO: unreviewed"]
+    assert notifier.sent == ["Rs 412 to ZOMATO, what was this?"]
+    [rows] = notifier.buttons
+    labels = [b.label for row in rows for b in row]
+    assert labels == [
+        "Food delivery",
+        "Eating out",
+        "Groceries",
+        "Shopping",
+        "Transport",
+        "Bills",
+        "Entertainment",
+        "Other",
+    ]
+    assert all(len(row) <= 2 for row in rows)
+    assert all(b.data.startswith("r:") and len(b.data.encode()) <= 64 for row in rows for b in row)
 
 
 def test_llm_category_is_marked_as_guessed(settings):

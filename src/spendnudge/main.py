@@ -9,6 +9,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from telegram.error import TelegramError
+from telegram.ext import Application
 
 from spendnudge.bot.handlers import build_bot
 from spendnudge.config import Settings
@@ -72,6 +74,22 @@ def default_notifier(settings: Settings) -> Notifier:
     )
 
 
+async def start_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) -> Application | None:
+    """Best effort: Telegram being unreachable at startup must not stop /sms from accepting payments."""
+    bot = build_bot(settings, categorizer, notifier)
+    try:
+        await bot.initialize()
+        await bot.start()
+        await bot.updater.start_polling(allowed_updates=["message", "callback_query"])
+    except TelegramError as exc:
+        logger.warning("telegram bot not started", extra={"fields": {"error": type(exc).__name__}})
+        if bot.running:
+            await bot.stop()
+        await bot.shutdown()
+        return None
+    return bot
+
+
 def create_app(
     settings: Settings | None = None,
     categorizer: Categorizer | None = None,
@@ -95,12 +113,7 @@ def create_app(
         )
         scheduler.start()
         app.state.scheduler = scheduler
-        bot = None
-        if telegram_configured(settings):
-            bot = build_bot(settings, categorizer, notifier)
-            await bot.initialize()
-            await bot.start()
-            await bot.updater.start_polling(allowed_updates=["message", "callback_query"])
+        bot = await start_bot(settings, categorizer, notifier) if telegram_configured(settings) else None
         fields = {"db_path": str(settings.db_path), "bot": bot is not None}
         logger.info("started", extra={"fields": fields})
         try:

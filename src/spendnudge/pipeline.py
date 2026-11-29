@@ -18,7 +18,8 @@ from spendnudge.domain.ist import ist_day_bounds
 from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, LlmCall, ReviewReason
 from spendnudge.domain.money import format_rupees
 from spendnudge.domain.redaction import find_account_label, redact
-from spendnudge.notify.base import Notifier
+from spendnudge.domain.review import SAME_PAYMENT, SELF_TRANSFER, resolve, review_choices
+from spendnudge.notify.base import Button, Buttons, Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.parsers.registry import parse_sms
 from spendnudge.storage import repository as repo
@@ -110,49 +111,132 @@ def ingest_chat(
 def process_message(
     db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer, notifier: Notifier
 ) -> None:
-    """Background step: stored message -> transaction -> confirmation.
+    """Background step: stored message -> transaction -> confirmation or review question.
 
     Never raises; failures are recorded on the message.
     """
     conn = connect(db_path)
     try:
-        stored = _process(conn, message_id, settings, categorizer)
+        transaction_id = _process(conn, message_id, settings, categorizer)
+        txn = repo.get_transaction(conn, transaction_id) if transaction_id else None
     except Exception as exc:
         logger.exception("processing failed", extra={"fields": {"message_id": message_id}})
         repo.mark_message_failed(conn, message_id, type(exc).__name__)
         return
     finally:
         conn.close()
-    if stored is not None:
-        notifier.send(confirmation_text(stored))
+    if txn is not None:
+        notify_transaction(notifier, txn)
+
+
+def notify_transaction(notifier: Notifier, txn: sqlite3.Row) -> bool:
+    if txn["status"] == "needs_review":
+        return notifier.send(*review_prompt(txn))
+    return notifier.send(confirmation_text(txn))
+
+
+def _amount(txn: sqlite3.Row) -> str:
+    return format_rupees(abs(txn["amount_paise"]))
+
+
+def _merchant(txn: sqlite3.Row) -> str:
+    return txn["merchant_raw"] or "unknown merchant"
+
+
+def _category_head(txn: sqlite3.Row) -> str:
+    if txn["kind"] == Kind.REFUND:
+        return f"Refund {_amount(txn)} from {_merchant(txn)}"
+    return f"{_amount(txn)} at {_merchant(txn)}"
+
+
+def _label(category: str) -> str:
+    return category.replace("_", " ")
+
+
+def confirmation_text(txn: sqlite3.Row) -> str:
+    return f"{_category_head(txn)}: {_label(txn['category'])}" + (
+        " (guessed)" if txn["parse_method"] == "llm" else ""
+    )
+
+
+CHOICE_LABELS = {
+    **{c.value: _label(c.value).capitalize() for c in Category},
+    SELF_TRANSFER: "My own transfer",
+    SAME_PAYMENT: "Same payment",
+}
+REVIEW_CALLBACK_PREFIX = "r"
+
+
+def review_callback(transaction_id: int, choice: str) -> str:
+    """Button payload; Telegram allows at most 64 bytes."""
+    return f"{REVIEW_CALLBACK_PREFIX}:{transaction_id}:{choice}"
+
+
+def parse_review_callback(data: str) -> tuple[int, str] | None:
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != REVIEW_CALLBACK_PREFIX or not parts[1].isdigit():
+        return None
+    return int(parts[1]), parts[2]
+
+
+def review_prompt(txn: sqlite3.Row) -> tuple[str, Buttons]:
+    reason, kind = ReviewReason(txn["review_reason"]), Kind(txn["kind"])
+    if reason is ReviewReason.POSSIBLE_DUPLICATE:
+        text = (
+            f"{_amount(txn)} at {_merchant(txn)} may already be logged. "
+            "Same payment, or pick a category if it was a second one."
+        )
+    elif kind is Kind.REFUND:
+        text = f"Refund {_amount(txn)} from {_merchant(txn)}, what was it for?"
+    else:
+        text = f"{_amount(txn)} to {_merchant(txn)}, what was this?"
+    buttons = [Button(CHOICE_LABELS[c], review_callback(txn["id"], c)) for c in review_choices(reason, kind)]
+    return text, [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+
+
+ALREADY_ANSWERED = "Already answered."
+NOT_OFFERED = "That option is not available for this payment."
 
 
 @dataclass(frozen=True)
-class StoredTransaction:
-    amount_paise: int
-    kind: Kind
-    merchant: str | None
-    category: str | None
-    parse_method: str
-    needs_review: bool
+class ReviewAnswer:
+    applied: bool
+    text: str
 
 
-def confirmation_text(txn: StoredTransaction) -> str:
-    merchant = txn.merchant or "unknown merchant"
-    if txn.kind is Kind.REFUND:
-        head = f"Refund {format_rupees(-txn.amount_paise)} from {merchant}"
-    else:
-        head = f"{format_rupees(txn.amount_paise)} {'to' if txn.needs_review else 'at'} {merchant}"
-    if txn.needs_review or txn.category is None:
-        return f"{head}: unreviewed"
-    label = txn.category.replace("_", " ")
-    return f"{head}: {label}" + (" (guessed)" if txn.parse_method == "llm" else "")
+def answer_review(conn: sqlite3.Connection, transaction_id: int, choice: str) -> ReviewAnswer:
+    """Apply a review button tap; repeated, stale or forged taps change nothing."""
+    txn = repo.get_transaction(conn, transaction_id)
+    if txn is None or txn["status"] != "needs_review":
+        return ReviewAnswer(False, ALREADY_ANSWERED)
+    resolution = resolve(ReviewReason(txn["review_reason"]), Kind(txn["kind"]), choice)
+    if resolution is None:
+        return ReviewAnswer(False, NOT_OFFERED)
+    with conn:
+        applied = repo.apply_review_answer(
+            conn,
+            transaction_id,
+            status=resolution.status,
+            kind=resolution.kind.value,
+            category=resolution.category.value if resolution.category else None,
+            keeps_duplicate_link=resolution.keeps_duplicate_link,
+        )
+        if applied and resolution.remember_alias and txn["merchant_norm"]:
+            repo.upsert_alias(conn, txn["merchant_norm"], resolution.category.value, "user", utc_now())
+    if not applied:
+        return ReviewAnswer(False, ALREADY_ANSWERED)
+    logger.info("review answered", extra={"fields": {"transaction_id": transaction_id, "choice": choice}})
+    if choice == SELF_TRANSFER:
+        return ReviewAnswer(True, f"{_amount(txn)} to {_merchant(txn)}: your own transfer, not counted")
+    if choice == SAME_PAYMENT:
+        return ReviewAnswer(True, f"{_amount(txn)} at {_merchant(txn)}: same payment, removed from totals")
+    return ReviewAnswer(True, f"{_category_head(txn)}: {_label(choice)} (saved)")
 
 
 def _process(
     conn: sqlite3.Connection, message_id: int, settings: Settings, categorizer: Categorizer
-) -> StoredTransaction | None:
-    """Returns the stored transaction when it counts toward spend, so the caller confirms it."""
+) -> int | None:
+    """Returns the new transaction's id when it counts toward spend, so the caller notifies about it."""
     message = repo.get_message(conn, message_id)
     if message is None or message["status"] not in ("received", "failed"):
         return None
@@ -221,7 +305,7 @@ def _process(
         confidence = "high"
 
     with conn:
-        repo.insert_transaction(
+        transaction_id = repo.insert_transaction(
             conn,
             {
                 "message_id": message_id,
@@ -251,13 +335,4 @@ def _process(
         "message processed",
         extra={"fields": {"message_id": message_id, "kind": kind.value, "review_reason": reason}},
     )
-    if kind not in COUNTED_KINDS:
-        return None
-    return StoredTransaction(
-        amount_paise=amount,
-        kind=kind,
-        merchant=parsed.merchant,
-        category=category,
-        parse_method=parse_method,
-        needs_review=reason is not None,
-    )
+    return transaction_id if kind in COUNTED_KINDS else None
