@@ -3,12 +3,14 @@ import logging
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from telegram import Update
 
 from spendnudge.bot.handlers import build_bot, owner_filter
 from spendnudge.main import configure_logging
 from spendnudge.notify.base import LogNotifier
 from spendnudge.notify.telegram import TelegramNotifier
+from spendnudge.pipeline import no_llm
 
 TOKEN = "123456:test-token-not-real"
 OK = httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
@@ -125,6 +127,7 @@ def test_owner_filter_accepts_only_the_configured_chat():
     assert not owner.check_update(_update(99))
 
 
-def test_bot_builds_without_network():
-    bot = build_bot(TOKEN, 42)
+def test_bot_builds_without_network(settings):
+    configured = settings.model_copy(update={"telegram_bot_token": SecretStr(TOKEN), "telegram_chat_id": 42})
+    bot = build_bot(configured, no_llm, LogNotifier())
     assert any(handlers for handlers in bot.handlers.values())

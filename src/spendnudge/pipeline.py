@@ -19,6 +19,7 @@ from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Ki
 from spendnudge.domain.money import format_rupees
 from spendnudge.domain.redaction import find_account_label, redact
 from spendnudge.notify.base import Notifier
+from spendnudge.parsers.chat import parse_chat
 from spendnudge.parsers.registry import parse_sms
 from spendnudge.storage import repository as repo
 from spendnudge.storage.db import connect, utc_now
@@ -79,6 +80,33 @@ def ingest_sms(conn: sqlite3.Connection, text: str, settings: Settings, received
     return IngestResult(status=status, message_id=stored.id)
 
 
+def ingest_chat(
+    conn: sqlite3.Connection,
+    text: str,
+    settings: Settings,
+    *,
+    chat_id: int,
+    telegram_message_id: int,
+    received_at: str,
+) -> IngestResult:
+    """Store a manual entry already accepted by `parse_chat`; Telegram redelivering it is a duplicate."""
+    stored = repo.insert_message(
+        conn,
+        source="chat",
+        redacted_text=redact(text),
+        dedupe_hmac=message_hmac(
+            f"tg:{chat_id}:{telegram_message_id}", settings.dedupe_hmac_key.get_secret_value()
+        ),
+        account_label=None,
+        received_at=received_at,
+        status="received",
+        filter_reason=None,
+    )
+    status = IngestStatus.RECEIVED if stored.is_new else IngestStatus.DUPLICATE
+    logger.info("chat ingested", extra={"fields": {"message_id": stored.id, "status": status.value}})
+    return IngestResult(status=status, message_id=stored.id)
+
+
 def process_message(
     db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer, notifier: Notifier
 ) -> None:
@@ -133,7 +161,8 @@ def _process(
             repo.set_message_status(conn, message_id, "processed")
         return None
 
-    parsed = parse_sms(message["redacted_text"])
+    parse = parse_chat if message["source"] == "chat" else parse_sms
+    parsed = parse(message["redacted_text"])
     if parsed is None:
         raise UnparseableMessage
 
