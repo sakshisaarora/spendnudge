@@ -1,15 +1,20 @@
+import hmac
 import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from spendnudge.config import Settings
-from spendnudge.storage.db import connect, init_db
+from spendnudge.pipeline import IngestResult, IngestStatus, ingest_sms
+from spendnudge.storage.db import connect, init_db, utc_now
 
 logger = logging.getLogger("spendnudge")
+
+MAX_SMS_BYTES = 2048
 
 
 class JsonFormatter(logging.Formatter):
@@ -62,6 +67,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.exception("health check failed")
             return JSONResponse({"status": "error", "db": "unavailable"}, status_code=503)
         return JSONResponse({"status": "ok", "db": "ok"})
+
+    @app.post("/sms")
+    async def receive_sms(request: Request) -> JSONResponse:
+        supplied = request.headers.get("x-webhook-secret", "")
+        expected = settings.webhook_secret.get_secret_value()
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            logger.warning("sms rejected", extra={"fields": {"reason": "bad_secret"}})
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_SMS_BYTES:
+            return JSONResponse({"error": "too_large"}, status_code=413)
+        body = await request.body()
+        if len(body) > MAX_SMS_BYTES:
+            return JSONResponse({"error": "too_large"}, status_code=413)
+        try:
+            text = body.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return JSONResponse({"error": "not_utf8"}, status_code=400)
+        if not text:
+            return JSONResponse({"error": "empty"}, status_code=400)
+
+        result = await run_in_threadpool(_ingest, text)
+        status_code = 200 if result.status is IngestStatus.DUPLICATE else 202
+        return JSONResponse({"status": result.status.value, "message_id": result.message_id}, status_code)
+
+    def _ingest(text: str) -> IngestResult:
+        conn = connect(settings.db_path)
+        try:
+            return ingest_sms(conn, text, settings, received_at=utc_now())
+        finally:
+            conn.close()
 
     return app
 

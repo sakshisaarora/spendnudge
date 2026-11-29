@@ -4,7 +4,8 @@
 CREATE TABLE messages (
     id            INTEGER PRIMARY KEY,
     source        TEXT    NOT NULL CHECK (source IN ('sms', 'chat')),
-    redacted_text TEXT    NOT NULL CHECK (length(redacted_text) BETWEEN 1 AND 2048),
+    -- Webhook caps input at 2048 bytes; redaction tokens can make the text slightly longer.
+    redacted_text TEXT    NOT NULL CHECK (length(redacted_text) BETWEEN 1 AND 4096),
     -- sms: HMAC of the normalized original text; chat: HMAC of 'tg:<chat_id>:<message_id>', so Telegram redelivery dedupes.
     dedupe_hmac   TEXT    NOT NULL UNIQUE
                           CHECK (length(dedupe_hmac) = 64 AND dedupe_hmac NOT GLOB '*[^0-9a-f]*'),
