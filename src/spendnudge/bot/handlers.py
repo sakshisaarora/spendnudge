@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 
 from telegram import Update
 from telegram.ext import (
@@ -14,6 +15,9 @@ from telegram.ext import (
 )
 
 from spendnudge.config import Settings
+from spendnudge.domain.ist import IST, TIMESTAMP_FORMAT, ist_day_bounds, ist_month_bounds
+from spendnudge.domain.money import format_rupees, to_paise
+from spendnudge.domain.totals import summarize
 from spendnudge.notify.base import Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.pipeline import (
@@ -27,15 +31,21 @@ from spendnudge.pipeline import (
     notify_transaction,
     parse_review_callback,
     process_message,
+    summary_text,
 )
-from spendnudge.storage.db import connect, format_utc
-from spendnudge.storage.repository import oldest_review
+from spendnudge.storage import repository as repo
+from spendnudge.storage.db import connect, format_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
-HELP_TEXT = "spendnudge is running. Log a cash spend with: spent 250 on chai"
+HELP_TEXT = (
+    "spendnudge is running. Log a cash spend with: spent 250 on chai\n"
+    "/today  /month  /review  /budget 15000  /roast on|off"
+)
 CHAT_HINT = "Try: spent 250 on chai"
 NOTHING_TO_REVIEW = "Nothing to review."
+BUDGET_HINT = "No budget set. Try: /budget 15000"
+ROAST_HINT = "Try: /roast on or /roast off"
 
 Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]
 
@@ -122,7 +132,7 @@ def review_command_handler(settings: Settings, notifier: Notifier) -> Handler:
     def ask() -> bool:
         conn = connect(settings.db_path)
         try:
-            txn = oldest_review(conn)
+            txn = repo.oldest_review(conn)
         finally:
             conn.close()
         if txn is None:
@@ -137,6 +147,79 @@ def review_command_handler(settings: Settings, notifier: Notifier) -> Handler:
     return handle
 
 
+def summary_handler(settings: Settings, period: str, clock: Callable[[], str] = utc_now) -> Handler:
+    """/today (IST day, payment count) or /month (IST month, budget progress)."""
+
+    def build() -> str:
+        now = clock()
+        start, end = ist_day_bounds(now) if period == "today" else ist_month_bounds(now)
+        conn = connect(settings.db_path)
+        try:
+            summary = summarize(repo.spend_rows(conn, start, end))
+            budget = repo.get_settings(conn)["monthly_budget_paise"]
+        finally:
+            conn.close()
+        if period == "today":
+            return summary_text("Today", summary, with_budget=False)
+        title = datetime.strptime(now, TIMESTAMP_FORMAT).replace(tzinfo=UTC).astimezone(IST).strftime("%B")
+        return summary_text(title, summary, budget_paise=budget, with_budget=True)
+
+    async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(await asyncio.to_thread(build))
+
+    return handle
+
+
+def budget_handler(settings: Settings) -> Handler:
+    """/budget shows the monthly budget; /budget 15000 sets it."""
+
+    def run(args: list[str]) -> str:
+        conn = connect(settings.db_path)
+        try:
+            if not args:
+                budget = repo.get_settings(conn)["monthly_budget_paise"]
+                return f"Monthly budget: {format_rupees(budget)}" if budget else BUDGET_HINT
+            try:
+                budget = to_paise("".join(args))
+            except ValueError:
+                return BUDGET_HINT
+            with conn:
+                repo.set_monthly_budget(conn, budget, utc_now())
+        finally:
+            conn.close()
+        logger.info("budget set")
+        return f"Monthly budget set to {format_rupees(budget)}."
+
+    async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(await asyncio.to_thread(run, list(context.args or [])))
+
+    return handle
+
+
+def roast_handler(settings: Settings) -> Handler:
+    """/roast on|off; /roast alone shows the current setting."""
+
+    def run(args: list[str]) -> str:
+        choice = " ".join(args).lower()
+        conn = connect(settings.db_path)
+        try:
+            if not choice:
+                enabled = bool(repo.get_settings(conn)["roast_mode"])
+                return f"Roast mode is {'on' if enabled else 'off'}. {ROAST_HINT}"
+            if choice not in ("on", "off"):
+                return ROAST_HINT
+            with conn:
+                repo.set_roast_mode(conn, choice == "on", utc_now())
+        finally:
+            conn.close()
+        return f"Roast mode {choice}."
+
+    async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.effective_message.reply_text(await asyncio.to_thread(run, list(context.args or [])))
+
+    return handle
+
+
 def build_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) -> Application:
     """Bot that answers only the owner's chat; updates from any other chat are logged and dropped."""
     # Scheduling is done by our own APScheduler; the library's job queue would be a second scheduler.
@@ -145,6 +228,10 @@ def build_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) 
     app.add_handler(MessageHandler(~owner, ignore_stranger), group=-1)
     app.add_handler(CommandHandler("start", start, filters=owner))
     app.add_handler(CommandHandler("review", review_command_handler(settings, notifier), filters=owner))
+    app.add_handler(CommandHandler("today", summary_handler(settings, "today"), filters=owner))
+    app.add_handler(CommandHandler("month", summary_handler(settings, "month"), filters=owner))
+    app.add_handler(CommandHandler("budget", budget_handler(settings), filters=owner))
+    app.add_handler(CommandHandler("roast", roast_handler(settings), filters=owner))
     app.add_handler(CallbackQueryHandler(review_answer_handler(settings)))
     app.add_handler(
         MessageHandler(

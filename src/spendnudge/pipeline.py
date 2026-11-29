@@ -19,6 +19,7 @@ from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Ki
 from spendnudge.domain.money import format_rupees
 from spendnudge.domain.redaction import find_account_label, redact
 from spendnudge.domain.review import SAME_PAYMENT, SELF_TRANSFER, resolve, review_choices
+from spendnudge.domain.totals import Summary, budget_percent
 from spendnudge.notify.base import Button, Buttons, Notifier
 from spendnudge.parsers.chat import parse_chat
 from spendnudge.parsers.registry import parse_sms
@@ -192,6 +193,28 @@ def review_prompt(txn: sqlite3.Row) -> tuple[str, Buttons]:
         text = f"{_amount(txn)} to {_merchant(txn)}, what was this?"
     buttons = [Button(CHOICE_LABELS[c], review_callback(txn["id"], c)) for c in review_choices(reason, kind)]
     return text, [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+
+
+def summary_text(title: str, summary: Summary, *, budget_paise: int | None = None, with_budget: bool) -> str:
+    """'/today' shows the payment count; '/month' shows progress against the monthly budget."""
+    total = format_rupees(summary.total_paise)
+    if with_budget:
+        percent = budget_percent(summary.total_paise, budget_paise)
+        if percent is None:
+            head = f"{title}: {total}. No budget set: /budget 15000"
+        else:
+            head = f"{title}: {total} of {format_rupees(budget_paise)} budget ({percent}%)"
+    elif not (summary.payments or summary.unreviewed_count or summary.by_category):
+        head = f"{title}: nothing logged yet."
+    else:
+        plural = "" if summary.payments == 1 else "s"
+        head = f"{title}: {total} across {summary.payments} payment{plural}"
+    lines = [head]
+    lines += [f"{_label(category)} {format_rupees(paise)}" for category, paise in summary.by_category]
+    if summary.unreviewed_count:
+        waiting = f"{summary.unreviewed_count} waiting, /review"
+        lines.append(f"unreviewed {format_rupees(summary.unreviewed_paise)} ({waiting})")
+    return "\n".join(lines)
 
 
 ALREADY_ANSWERED = "Already answered."
