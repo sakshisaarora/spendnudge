@@ -3,12 +3,15 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC
 
+from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from spendnudge.config import Settings
+from spendnudge.jobs.retry_sweep import sweep_messages
 from spendnudge.pipeline import Categorizer, IngestResult, IngestStatus, ingest_sms, no_llm, process_message
 from spendnudge.storage.db import connect, init_db, utc_now
 
@@ -49,8 +52,18 @@ def create_app(settings: Settings | None = None, categorizer: Categorizer = no_l
             init_db(conn)
         finally:
             conn.close()
+        # One worker and no overlap: a slow sweep is skipped rather than run twice in parallel.
+        scheduler = BackgroundScheduler(timezone=UTC, job_defaults={"max_instances": 1, "coalesce": True})
+        scheduler.add_job(
+            sweep_messages, "interval", minutes=1, args=[settings, categorizer], id="retry_sweep"
+        )
+        scheduler.start()
+        app.state.scheduler = scheduler
         logger.info("started", extra={"fields": {"db_path": str(settings.db_path)}})
-        yield
+        try:
+            yield
+        finally:
+            scheduler.shutdown(wait=False)
 
     app = FastAPI(title="spendnudge", lifespan=lifespan)
     app.state.settings = settings
