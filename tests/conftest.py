@@ -4,6 +4,12 @@ import pytest
 
 from spendnudge.config import Settings
 
+SMS_FIXTURES = Path(__file__).parent / "fixtures" / "sms"
+
+
+def load_sms(name: str) -> str:
+    return (SMS_FIXTURES / f"{name}.txt").read_text(encoding="utf-8")
+
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
