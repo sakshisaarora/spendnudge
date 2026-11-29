@@ -59,10 +59,10 @@ def txn_for(db, message_id: int):
     return db.execute("SELECT * FROM transactions WHERE message_id = ?", (message_id,)).fetchone()
 
 
-def tap(settings, data: str, chat_id: int = OWNER) -> FakeQuery:
+def tap(settings, data: str, chat_id: int = OWNER, notifier=None) -> FakeQuery:
     query = FakeQuery(data)
     update = SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=chat_id))
-    asyncio.run(review_answer_handler(settings)(update, None))
+    asyncio.run(review_answer_handler(settings, notifier or FakeNotifier())(update, None))
     return query
 
 

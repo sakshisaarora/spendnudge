@@ -41,6 +41,13 @@ def summarize(rows: Iterable[SpendRow]) -> Summary:
     return Summary(total, payments, tuple(ordered), unreviewed, unreviewed_count)
 
 
+def food_orders(rows: Iterable[SpendRow]) -> int:
+    """Live food-delivery spends; an unreviewed payment has no category yet, so it is not counted."""
+    return sum(
+        1 for r in rows if r.kind == Kind.SPEND and r.category == "food_delivery" and r.status != "rejected"
+    )
+
+
 def budget_percent(spent_paise: int, budget_paise: int | None) -> int | None:
     if budget_paise is None:
         return None

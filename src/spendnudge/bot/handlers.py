@@ -27,6 +27,7 @@ from spendnudge.pipeline import (
     IngestStatus,
     ReviewAnswer,
     answer_review,
+    deliver_alerts,
     ingest_chat,
     notify_transaction,
     parse_review_callback,
@@ -96,13 +97,21 @@ def chat_entry_handler(settings: Settings, categorizer: Categorizer, notifier: N
     return handle
 
 
-def review_answer_handler(settings: Settings) -> Handler:
-    """A review button tap: apply it once, then replace the question with the answer."""
+def review_answer_handler(settings: Settings, notifier: Notifier) -> Handler:
+    """A review button tap: apply it once, replace the question with the answer, then send any alerts
+    the answer released."""
 
     def apply(transaction_id: int, choice: str) -> ReviewAnswer:
         conn = connect(settings.db_path)
         try:
-            return answer_review(conn, transaction_id, choice)
+            return answer_review(conn, transaction_id, choice, settings)
+        finally:
+            conn.close()
+
+    def deliver(alert_ids: list[int]) -> None:
+        conn = connect(settings.db_path)
+        try:
+            deliver_alerts(conn, notifier, alert_ids)
         finally:
             conn.close()
 
@@ -121,6 +130,8 @@ def review_answer_handler(settings: Settings) -> Handler:
         await query.answer(answer.text if not answer.applied else None)
         if answer.applied:
             await query.edit_message_text(answer.text)
+            if answer.alert_ids:
+                await asyncio.to_thread(deliver, list(answer.alert_ids))
 
     return handle
 
@@ -231,7 +242,7 @@ def build_bot(settings: Settings, categorizer: Categorizer, notifier: Notifier) 
     app.add_handler(CommandHandler("month", summary_handler(settings, "month"), filters=owner))
     app.add_handler(CommandHandler("budget", budget_handler(settings), filters=owner))
     app.add_handler(CommandHandler("roast", roast_handler(settings), filters=owner))
-    app.add_handler(CallbackQueryHandler(review_answer_handler(settings)))
+    app.add_handler(CallbackQueryHandler(review_answer_handler(settings, notifier)))
     app.add_handler(
         MessageHandler(
             owner & filters.TEXT & ~filters.COMMAND, chat_entry_handler(settings, categorizer, notifier)

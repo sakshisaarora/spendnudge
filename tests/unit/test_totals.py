@@ -1,6 +1,6 @@
 import pytest
 
-from spendnudge.domain.totals import SpendRow, Summary, budget_percent, summarize
+from spendnudge.domain.totals import SpendRow, Summary, budget_percent, food_orders, summarize
 
 
 def row(amount: int, kind: str = "spend", category: str | None = None, status: str = "confirmed") -> SpendRow:
@@ -72,3 +72,19 @@ def test_empty_period():
 )
 def test_budget_percent_rounds_down(spent, budget, percent):
     assert budget_percent(spent, budget) == percent
+
+
+def test_food_orders_counts_live_food_delivery_spends_only():
+    rows = [
+        row(41200, category="food_delivery"),
+        row(29900, category="food_delivery"),
+        row(-29900, kind="refund", category="food_delivery"),
+        row(41200, category="food_delivery", status="rejected"),
+        row(25000, category="eating_out"),
+        row(89900, status="needs_review"),
+    ]
+    assert food_orders(rows) == 2
+
+
+def test_food_orders_on_an_empty_day():
+    assert food_orders([]) == 0

@@ -200,6 +200,60 @@ def set_roast_mode(conn: sqlite3.Connection, enabled: bool, now: str) -> None:
     conn.execute("UPDATE settings SET roast_mode = ?, updated_at = ? WHERE id = 1", (int(enabled), now))
 
 
+def created_budget_thresholds(conn: sqlite3.Connection, ist_month: str) -> frozenset[int]:
+    """Thresholds already created this month, pending or sent; either way they are not created again."""
+    rows = conn.execute(
+        "SELECT alert_key FROM alerts WHERE alert_key LIKE ?", (f"budget_threshold:{ist_month}:%",)
+    ).fetchall()
+    return frozenset(int(row["alert_key"].rsplit(":", 1)[1]) for row in rows)
+
+
+def insert_alert(
+    conn: sqlite3.Connection, *, key: str, rule: str, transaction_id: int | None, body: str, now: str
+) -> int | None:
+    """Store a pending alert; None if its key already exists, which is how each alert fires once."""
+    row = conn.execute(
+        """
+        INSERT INTO alerts (alert_key, rule, transaction_id, body, status, created_at)
+        VALUES (?, ?, ?, ?, 'pending', ?)
+        ON CONFLICT (alert_key) DO NOTHING
+        RETURNING id
+        """,
+        (key, rule, transaction_id, body, now),
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def get_alert(conn: sqlite3.Connection, alert_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+
+
+def mark_alert_sent(conn: sqlite3.Connection, alert_id: int, now: str) -> None:
+    conn.execute(
+        "UPDATE alerts SET status = 'sent', sent_at = ?, attempts = attempts + 1"
+        " WHERE id = ? AND status = 'pending'",
+        (now, alert_id),
+    )
+
+
+def record_alert_failure(conn: sqlite3.Connection, alert_id: int) -> None:
+    conn.execute("UPDATE alerts SET attempts = attempts + 1 WHERE id = ? AND status = 'pending'", (alert_id,))
+
+
+def resendable_alert_ids(
+    conn: sqlite3.Connection, *, created_after: str, created_before: str, max_attempts: int
+) -> list[int]:
+    rows = conn.execute(
+        """
+        SELECT id FROM alerts
+        WHERE status = 'pending' AND created_at > ? AND created_at <= ? AND attempts < ?
+        ORDER BY created_at, id
+        """,
+        (created_after, created_before, max_attempts),
+    ).fetchall()
+    return [row["id"] for row in rows]
+
+
 def set_message_status(conn: sqlite3.Connection, message_id: int, status: str) -> None:
     conn.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
 
