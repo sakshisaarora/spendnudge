@@ -44,7 +44,7 @@ src/spendnudge/
 tests/  unit/  integration/  fixtures/sms/
 eval/   dataset + run_eval.py
 scripts/simulate_sms.py
-docs/   DESIGN.md
+docs/   spec.md architecture.md DESIGN.md
 ```
 `domain/` must never import FastAPI, Telegram, the LLM client or storage. Changes to this layout need approval.
 
