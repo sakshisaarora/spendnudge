@@ -10,9 +10,12 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from spendnudge.bot.handlers import build_bot
 from spendnudge.config import Settings
 from spendnudge.jobs.retry_sweep import sweep_messages
 from spendnudge.llm.client import GeminiCategorizer
+from spendnudge.notify.base import LogNotifier, Notifier
+from spendnudge.notify.telegram import TelegramNotifier
 from spendnudge.pipeline import Categorizer, IngestResult, IngestStatus, ingest_sms, no_llm, process_message
 from spendnudge.storage.db import connect, init_db, utc_now
 
@@ -41,6 +44,8 @@ def configure_logging() -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(logging.INFO)
+    # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def default_categorizer(settings: Settings) -> Categorizer:
@@ -55,9 +60,26 @@ def default_categorizer(settings: Settings) -> Categorizer:
     )
 
 
-def create_app(settings: Settings | None = None, categorizer: Categorizer | None = None) -> FastAPI:
+def telegram_configured(settings: Settings) -> bool:
+    return settings.telegram_bot_token is not None and settings.telegram_chat_id is not None
+
+
+def default_notifier(settings: Settings) -> Notifier:
+    if not telegram_configured(settings):
+        return LogNotifier()
+    return TelegramNotifier(
+        token=settings.telegram_bot_token.get_secret_value(), chat_id=settings.telegram_chat_id
+    )
+
+
+def create_app(
+    settings: Settings | None = None,
+    categorizer: Categorizer | None = None,
+    notifier: Notifier | None = None,
+) -> FastAPI:
     settings = settings or Settings()
     categorizer = categorizer or default_categorizer(settings)
+    notifier = notifier or default_notifier(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -69,21 +91,35 @@ def create_app(settings: Settings | None = None, categorizer: Categorizer | None
         # One worker and no overlap: a slow sweep is skipped rather than run twice in parallel.
         scheduler = BackgroundScheduler(timezone=UTC, job_defaults={"max_instances": 1, "coalesce": True})
         scheduler.add_job(
-            sweep_messages, "interval", minutes=1, args=[settings, categorizer], id="retry_sweep"
+            sweep_messages, "interval", minutes=1, args=[settings, categorizer, notifier], id="retry_sweep"
         )
         scheduler.start()
         app.state.scheduler = scheduler
-        logger.info("started", extra={"fields": {"db_path": str(settings.db_path)}})
+        bot = None
+        if telegram_configured(settings):
+            bot = build_bot(settings.telegram_bot_token.get_secret_value(), settings.telegram_chat_id)
+            await bot.initialize()
+            await bot.start()
+            await bot.updater.start_polling(allowed_updates=["message", "callback_query"])
+        fields = {"db_path": str(settings.db_path), "bot": bot is not None}
+        logger.info("started", extra={"fields": fields})
         try:
             yield
         finally:
+            if bot is not None:
+                await bot.updater.stop()
+                await bot.stop()
+                await bot.shutdown()
             scheduler.shutdown(wait=False)
             if isinstance(categorizer, GeminiCategorizer):
                 categorizer.close()
+            if isinstance(notifier, TelegramNotifier):
+                notifier.close()
 
     app = FastAPI(title="spendnudge", lifespan=lifespan)
     app.state.settings = settings
     app.state.categorizer = categorizer
+    app.state.notifier = notifier
 
     @app.get("/health")
     def health() -> JSONResponse:
@@ -122,7 +158,7 @@ def create_app(settings: Settings | None = None, categorizer: Categorizer | None
         result = await run_in_threadpool(_ingest, text)
         if result.status is IngestStatus.RECEIVED:
             background_tasks.add_task(
-                process_message, settings.db_path, result.message_id, settings, categorizer
+                process_message, settings.db_path, result.message_id, settings, categorizer, notifier
             )
         status_code = 200 if result.status is IngestStatus.DUPLICATE else 202
         return JSONResponse({"status": result.status.value, "message_id": result.message_id}, status_code)

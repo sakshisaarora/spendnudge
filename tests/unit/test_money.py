@@ -1,6 +1,6 @@
 import pytest
 
-from spendnudge.domain.money import to_paise
+from spendnudge.domain.money import format_rupees, to_paise
 
 
 @pytest.mark.parametrize(
@@ -22,3 +22,21 @@ def test_to_paise(text, paise):
 def test_to_paise_rejects_bad_amounts(text):
     with pytest.raises(ValueError):
         to_paise(text)
+
+
+@pytest.mark.parametrize(
+    ("paise", "text"),
+    [
+        (41200, "Rs 412"),
+        (41250, "Rs 412.50"),
+        (12825, "Rs 128.25"),
+        (50, "Rs 0.50"),
+        (300000, "Rs 3,000"),
+        (8500000, "Rs 85,000"),
+        (10234567, "Rs 1,02,345.67"),
+        (1000000000, "Rs 1,00,00,000"),
+        (-20000, "-Rs 200"),
+    ],
+)
+def test_format_rupees_uses_indian_grouping(paise, text):
+    assert format_rupees(paise) == text

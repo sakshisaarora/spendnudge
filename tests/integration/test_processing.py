@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from spendnudge.domain.models import Category, CategoryResult, ReviewReason
 from spendnudge.main import create_app
+from spendnudge.notify.base import LogNotifier
 from spendnudge.pipeline import process_message
 from spendnudge.storage.db import connect
 from tests.conftest import load_sms
@@ -193,7 +194,7 @@ def test_sms_matching_a_chat_entry_on_the_same_ist_day_is_a_possible_duplicate(c
     db.execute("UPDATE messages SET status = 'received' WHERE id = ?", (message_id,))
     db.commit()
     chat_txn = seed_chat_transaction(db, 41200, "2026-11-28T05:00:00Z")
-    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE))
+    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE), LogNotifier())
     txn = txn_for(db, message_id)
     assert (txn["status"], txn["review_reason"], txn["duplicate_of"]) == (
         "needs_review",
@@ -209,7 +210,7 @@ def test_chat_entry_on_the_previous_ist_day_is_not_a_duplicate(client, db, setti
     db.execute("UPDATE messages SET status = 'received' WHERE id = ?", (message_id,))
     db.commit()
     seed_chat_transaction(db, 41200, "2026-11-28T18:28:00Z")
-    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE))
+    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE), LogNotifier())
     assert txn_for(db, message_id)["review_reason"] == "llm_unavailable"
 
 
@@ -223,7 +224,7 @@ def test_processing_error_marks_message_failed(client, db, categorizer):
 
 def test_processing_twice_creates_one_transaction(client, db, settings):
     message_id = send(client, load_sms("icici_upi_debit"))
-    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE))
+    process_message(settings.db_path, message_id, settings, FakeCategorizer(UNAVAILABLE), LogNotifier())
     assert db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 1
 
 
