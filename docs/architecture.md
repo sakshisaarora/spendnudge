@@ -103,7 +103,7 @@ sequenceDiagram
 
 Rules also re-run when a transaction's category or kind changes; alert keys make re-runs safe, and sent alerts are never retracted.
 
-Message status: `filtered` at ingest, otherwise `received`, then `processed` or `failed`. Chat entries enter at the parse step with `source = chat`.
+Message status: `filtered` at ingest, otherwise `received`, then `processed`, `failed`, or `duplicate` (its UPI reference already exists). Chat entries enter at the parse step with `source = chat`.
 
 ## Kinds and exclusions
 Bank and account: the matching parser is recorded as `parser` (bank name only). Last-4 digits found in memory are mapped to an own-account label from config (e.g. `hdfc_savings`, `icici_card`) and stored as `account_label`; the digits are never stored. Card-bill matching uses this label.
@@ -126,12 +126,12 @@ A person-to-person debit that is not to an own name/VPA is `spend` with status `
 ## Process model
 - One uvicorn process. FastAPI lifespan starts the Telegram bot (long polling) and APScheduler on startup and stops both on shutdown.
 - `/sms` does only fast, deterministic work before replying (secret, size, filter, account mapping, redact, store). The rest runs as a background task.
-- Scheduler: every minute, retry messages still `received` after 1 min or `failed` (up to 5 attempts); every minute, resend pending alerts; 22:00 IST, daily report.
+- Scheduler: every minute, retry messages still `received` after 5 min (longer than the LLM backoff, so the sweep does not race the background task) or `failed` (up to 5 attempts); every minute, resend pending alerts; 22:00 IST, daily report.
 - Processing is idempotent: one transaction per message (unique key), so a background task and a sweep racing on the same message create one transaction.
 - SQLite in WAL mode (readers don't block the writer), `busy_timeout` 5000 ms, short transactions: no LLM or Telegram call while a DB transaction is open. SQLite calls run in a worker thread so they don't block the bot's event loop.
 
 ## Observability
-- `llm_calls` table: model, tokens, cost, latency, outcome (ok, retried, rate_limited, timeout, invalid).
+- `llm_calls` table, one row per HTTP attempt: model, attempt number, tokens, cost (micro-USD), latency, outcome (ok, rate_limited, timeout, invalid, error).
 - Structured JSON logs with message id, stage and outcome; never message text or secrets.
 - Message status counts (filtered, processed, failed) and filter reasons; stored redacted records let filter precision be checked.
 - `eval/run_eval.py` replays the fixture set and reports accuracy per parser.
@@ -162,4 +162,9 @@ A person-to-person debit that is not to an own name/VPA is `spend` with status `
 - Alert delivery is at least once (`docs/spec.md` section 8).
 - v1 does not catch the same payment reported by two different SMS (bank and UPI app) unless both carry the same reference number.
 - Rotating `DEDUPE_HMAC_KEY` disables exact dedupe against messages stored before the rotation.
+- "My own transfer" is not remembered: aliases store categories, not kinds, so the next payment to the same person is asked again.
+- A rejected transaction cannot be restored in v1.
+
+## Schema
+`src/spendnudge/storage/schema.sql`, six tables: `messages` (redacted input, dedupe HMAC, retry state), `transactions` (one per message), `merchant_aliases`, `alerts` (outbox with unique key, also used for the daily report), `llm_calls` (one row per attempt, no text), `settings` (single row: budget, roast mode).
 - Simplifications that are designed but deferred are listed in `docs/spec.md` section 17.

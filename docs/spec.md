@@ -13,9 +13,9 @@ Python 3.11+, FastAPI, SQLite (WAL), APScheduler, python-telegram-bot (long poll
 ## 3. Ingestion
 1. `POST /sms`, `text/plain` body up to 2 KB, header `X-Webhook-Secret`. 401 missing/wrong secret; 400 empty body; 413 too large. 200 `{"status": "duplicate", "message_id": n}` when the same text already arrived; otherwise 202 `{"status": "received" | "filtered", "message_id": n}`.
 2. **In memory, before anything is written:** compute the dedupe hash (section 6) from the original text; detect OTP/promo; map account/card digits to own-account labels from config.
-3. **Redact** account/card numbers, balances and OTP codes, replaced by tokens (`[ACCT]`, `[BAL]`, `[CODE]`) so the text still parses.
+3. **Redact** account/card numbers, balances and OTP codes, replaced by tokens (`[ACCT]`, `[BAL]`, `[CODE]`) so the text still parses. Only account-shaped patterns (`XX1234`, `A/c *1234`, card formats) are masked, never bare numbers, so amounts and the 12-digit UPI reference survive in both SMS and chat text.
 4. **Store the redacted message** (immutable) with `received_at` (UTC), dedupe hash, account label and status: `filtered` with reason `otp` | `promo` (kept only to measure filter precision; never becomes a transaction), or `received`.
-5. **Reply and continue in the background.** Status moves to `processed` or `failed`; the scheduler retries failed or stuck messages.
+5. **Reply and continue in the background.** Status moves to `processed`, `failed`, or `duplicate` (reference number already stored); the scheduler retries failed or stuck messages.
 6. **Parse** the redacted text: the registry tries ICICI, then HDFC, then generic, extracting amount (integer paise), direction, merchant, reference number and parser name. Amount and direction always come from regex, never the LLM.
 7. **Classify kind** (section 4).
 8. **Resolve category** for `spend` and `refund`: alias table first, LLM for unknown merchants (merchant string only, category enum, temperature 0). The result is cached as `llm`; a user correction overrides it as `user`.
@@ -23,6 +23,8 @@ Python 3.11+, FastAPI, SQLite (WAL), APScheduler, python-telegram-bot (long poll
 10. **Evaluate rules and notify** (section 8).
 
 Chat entries ("spent 3000 on Zomato") enter at step 6 with `source = chat`.
+
+`parse_method` records how the category or kind was decided: `regex` (code, including a known alias and chat parsed by code), `llm`, or `user` (a review answer, which also sets confidence to high). Amount and direction are always regex.
 
 ## 4. Kinds and categories
 Kind, for every debit and credit, decided at classification time:
@@ -48,7 +50,7 @@ Confidence is a label derived from the path taken, not the model's own score (th
 | Bank parser + LLM category (not `other`) | medium | confirmed, shown as "guessed" |
 | Any review trigger below | low | needs_review |
 
-Review triggers (deterministic): only the generic parser matched; merchant missing; person-to-person UPI debit not to an own name/VPA; LLM returned `other`, was unavailable, or gave invalid output; near-duplicate (section 6).
+Review triggers (deterministic): only the generic parser matched; merchant missing; person-to-person UPI debit not to an own name/VPA; LLM returned `other`, was unavailable, or gave invalid output; near-duplicate (section 6). A row stores one `review_reason`; `possible_duplicate` wins, and after "two payments" the other triggers are re-checked.
 
 Review flow: the bot asks "Rs 899 to XYZ, what was this?" with category buttons, plus "my own transfer" for person-to-person debits. The answer updates the transaction and the alias table, so the same merchant is automatic next time.
 
@@ -58,12 +60,12 @@ Review flow: the bot asks "Rs 899 to XYZ, what was this?" with category buttons,
 | Tier | Key | Action |
 |---|---|---|
 | Exact | HMAC-SHA256 of the normalized original text (unique) | Drop silently |
-| Reference | UPI/bank reference number (unique when present) | Drop silently |
+| Reference | 12-digit UPI reference, unique across banks and apps (shorter bank-internal refs are not stored) | Message marked `duplicate`, no transaction |
 | Near-duplicate | SMS vs chat entry, see below | Store as `needs_review`, ask "keep both?" |
 
 The exact hash is computed in memory before redaction, keyed with `DEDUPE_HMAC_KEY` from `.env`. Hashing the redacted text would collapse two real same-amount payments whose only difference is a redacted field; the key stops anyone with the database from confirming a guessed SMS by hashing it.
 
-Near-duplicate (v1): a chat entry and an SMS transaction match when `amount_paise` and `direction` are equal and they fall on the same IST date. Nothing is merged automatically: the newer row is stored with `review_reason = possible_duplicate` and `duplicate_of = <earlier id>`, and both count until answered. "Same payment" marks the newer row `rejected` (removed from totals); "two payments" marks it `confirmed`.
+Near-duplicate (v1): a chat entry and an SMS transaction match when `amount_paise` and `direction` are equal and they fall on the same IST date. Nothing is merged automatically: the newer row is stored with `review_reason = possible_duplicate` and `duplicate_of = <earlier id>`, and both count until answered. "Same payment" marks the newer row `rejected` (removed from totals; not restorable in v1); "two payments" marks it `confirmed`.
 
 Certain duplicates are dropped; probable ones are asked about, never merged on a guess.
 
