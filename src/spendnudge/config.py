@@ -12,7 +12,6 @@ class Settings(BaseSettings):
     webhook_secret: SecretStr
     dedupe_hmac_key: SecretStr
     db_path: Path = Path("data/app.db")
-    timezone: str = "Asia/Kolkata"
 
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: int | None = None
