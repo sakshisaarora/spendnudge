@@ -40,7 +40,7 @@ src/spendnudge/
   storage/   db.py repository.py schema.sql
   notify/    base.py telegram.py
   bot/       handlers.py
-  jobs/      daily_report.py
+  jobs/      retry_sweep.py daily_report.py
 tests/  unit/  integration/  fixtures/sms/
 eval/   dataset + run_eval.py
 scripts/simulate_sms.py
