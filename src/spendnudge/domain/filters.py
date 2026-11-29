@@ -11,7 +11,7 @@ class FilterReason(StrEnum):
 _OTP = re.compile(r"\b(?:otp|one[- ]time password|verification code)\b", re.IGNORECASE)
 _AMOUNT = re.compile(r"\b(?:rs\.?|inr)\s*\d[\d,]*(?:\.\d+)?", re.IGNORECASE)
 _PAST_TENSE_VERB = re.compile(
-    r"\b(?:debited|credited|spent|sent|paid|refund(?:ed)?|reversed)\b", re.IGNORECASE
+    r"\b(?:debited|credited|spent|sent|paid|received|refund(?:ed)?|reversed)\b", re.IGNORECASE
 )
 _ACCOUNT_OR_UPI = re.compile(r"(?:[Xx]{2,}|\*+)\d{3,6}\b|\bUPI\b|\bVPA\b", re.IGNORECASE)
 # "Mandate" or "autopay" alone is not here: a completed autopay debit uses the same words.

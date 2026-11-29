@@ -30,6 +30,11 @@ def test_non_transactions_are_filtered_as_promo(name):
     assert classify_sms(load_sms(name)) is FilterReason.PROMO
 
 
+def test_card_payment_received_is_kept():
+    sms = "Payment of Rs 2,500.00 received on your HDFC Bank Credit Card XX9876 on 28-11-26."
+    assert classify_sms(sms) is None
+
+
 def test_future_debit_reminder_is_not_a_transaction():
     assert classify_sms("Rs 499 is due on your Credit Card XX9876 by 05-12-26.") is FilterReason.PROMO
 
