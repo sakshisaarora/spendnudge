@@ -34,7 +34,7 @@ Modular monolith: one FastAPI process, one SQLite file. Pure logic in `domain/` 
 ```
 src/spendnudge/
   main.py  config.py  pipeline.py
-  domain/    models.py money.py dedupe.py filters.py redaction.py rules.py   (pure, no I/O)
+  domain/    models.py money.py dedupe.py filters.py redaction.py classify.py ist.py rules.py   (pure, no I/O)
   parsers/   base.py registry.py banks/<bank>.py
   llm/       client.py prompts.py schemas.py
   storage/   db.py repository.py schema.sql

@@ -32,7 +32,7 @@ Kind, for every debit and credit, decided at classification time:
 | Kind | v1 rule |
 |---|---|
 | `self_transfer` | Debit to, or credit from, an own name/VPA in config |
-| `card_bill_payment` | Matches card-bill patterns ("credit card", "CC payment") or an own card label |
+| `card_bill_payment` | Matches card-bill wording ("credit card", "card bill", "CC payment", "received on your ... card") on either the bank side or the card side |
 | `refund` | Credit with refund/reversal wording |
 | `income` | Any other credit |
 | `spend` | Any other debit |
