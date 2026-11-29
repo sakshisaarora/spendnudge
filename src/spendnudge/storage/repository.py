@@ -41,6 +41,21 @@ def get_message(conn: sqlite3.Connection, message_id: int) -> sqlite3.Row | None
     return conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
 
 
+def find_retryable_message_ids(
+    conn: sqlite3.Connection, *, stuck_before: str, max_attempts: int
+) -> list[int]:
+    """Messages still 'received' since before the cutoff, or 'failed' with attempts left, oldest first."""
+    rows = conn.execute(
+        """
+        SELECT id FROM messages
+        WHERE (status = 'received' AND received_at < ?) OR (status = 'failed' AND attempts < ?)
+        ORDER BY received_at, id
+        """,
+        (stuck_before, max_attempts),
+    ).fetchall()
+    return [row["id"] for row in rows]
+
+
 def has_transaction(conn: sqlite3.Connection, message_id: int) -> bool:
     return (
         conn.execute("SELECT 1 FROM transactions WHERE message_id = ?", (message_id,)).fetchone() is not None
