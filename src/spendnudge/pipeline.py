@@ -16,7 +16,9 @@ from spendnudge.domain.dedupe import message_hmac
 from spendnudge.domain.filters import FilterReason, classify_sms
 from spendnudge.domain.ist import ist_day_bounds
 from spendnudge.domain.models import COUNTED_KINDS, Category, CategoryResult, Kind, LlmCall, ReviewReason
+from spendnudge.domain.money import format_rupees
 from spendnudge.domain.redaction import find_account_label, redact
+from spendnudge.notify.base import Notifier
 from spendnudge.parsers.registry import parse_sms
 from spendnudge.storage import repository as repo
 from spendnudge.storage.db import connect, utc_now
@@ -77,26 +79,59 @@ def ingest_sms(conn: sqlite3.Connection, text: str, settings: Settings, received
     return IngestResult(status=status, message_id=stored.id)
 
 
-def process_message(db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer) -> None:
-    """Background step: stored message -> transaction. Never raises; failures are recorded on the message."""
+def process_message(
+    db_path: Path, message_id: int, settings: Settings, categorizer: Categorizer, notifier: Notifier
+) -> None:
+    """Background step: stored message -> transaction -> confirmation.
+
+    Never raises; failures are recorded on the message.
+    """
     conn = connect(db_path)
     try:
-        _process(conn, message_id, settings, categorizer)
+        stored = _process(conn, message_id, settings, categorizer)
     except Exception as exc:
         logger.exception("processing failed", extra={"fields": {"message_id": message_id}})
         repo.mark_message_failed(conn, message_id, type(exc).__name__)
+        return
     finally:
         conn.close()
+    if stored is not None:
+        notifier.send(confirmation_text(stored))
 
 
-def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, categorizer: Categorizer) -> None:
+@dataclass(frozen=True)
+class StoredTransaction:
+    amount_paise: int
+    kind: Kind
+    merchant: str | None
+    category: str | None
+    parse_method: str
+    needs_review: bool
+
+
+def confirmation_text(txn: StoredTransaction) -> str:
+    merchant = txn.merchant or "unknown merchant"
+    if txn.kind is Kind.REFUND:
+        head = f"Refund {format_rupees(-txn.amount_paise)} from {merchant}"
+    else:
+        head = f"{format_rupees(txn.amount_paise)} {'to' if txn.needs_review else 'at'} {merchant}"
+    if txn.needs_review or txn.category is None:
+        return f"{head}: unreviewed"
+    label = txn.category.replace("_", " ")
+    return f"{head}: {label}" + (" (guessed)" if txn.parse_method == "llm" else "")
+
+
+def _process(
+    conn: sqlite3.Connection, message_id: int, settings: Settings, categorizer: Categorizer
+) -> StoredTransaction | None:
+    """Returns the stored transaction when it counts toward spend, so the caller confirms it."""
     message = repo.get_message(conn, message_id)
     if message is None or message["status"] not in ("received", "failed"):
-        return
+        return None
     if repo.has_transaction(conn, message_id):
         with conn:
             repo.set_message_status(conn, message_id, "processed")
-        return
+        return None
 
     parsed = parse_sms(message["redacted_text"])
     if parsed is None:
@@ -106,7 +141,7 @@ def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, cate
         with conn:
             repo.set_message_status(conn, message_id, "duplicate")
         logger.info("duplicate reference", extra={"fields": {"message_id": message_id}})
-        return
+        return None
 
     kind = classify_kind(
         parsed, message["redacted_text"], own_names=settings.own_names, own_vpas=settings.own_vpas
@@ -186,4 +221,14 @@ def _process(conn: sqlite3.Connection, message_id: int, settings: Settings, cate
     logger.info(
         "message processed",
         extra={"fields": {"message_id": message_id, "kind": kind.value, "review_reason": reason}},
+    )
+    if kind not in COUNTED_KINDS:
+        return None
+    return StoredTransaction(
+        amount_paise=amount,
+        kind=kind,
+        merchant=parsed.merchant,
+        category=category,
+        parse_method=parse_method,
+        needs_review=reason is not None,
     )
