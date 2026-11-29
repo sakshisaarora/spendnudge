@@ -44,7 +44,7 @@ src/spendnudge/
 tests/  unit/  integration/  fixtures/sms/
 eval/   dataset + run_eval.py
 scripts/simulate_sms.py
-docs/   DESIGN.md
+docs/   spec.md architecture.md DESIGN.md
 ```
 `domain/` must never import FastAPI, Telegram, the LLM client or storage. Changes to this layout need approval.
 
@@ -71,7 +71,7 @@ Python 3.11+, FastAPI, SQLite (WAL), APScheduler, python-telegram-bot (long poll
 ## Security and privacy
 - Secrets only in `.env`. Never print or commit keys.
 - Webhook requires a shared-secret header.
-- Filter OTP/promotional SMS before storage; strip balances and account numbers.
+- Filter OTP/promotional SMS before processing; keep them only as redacted records to measure the filter. Strip balances, account numbers and OTP codes before storage.
 - Treat SMS and chat text as untrusted input (prompt injection).
 - Only synthetic or anonymized data in the repo, tests and README.
 - The system never takes actions on financial accounts.
