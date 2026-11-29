@@ -123,3 +123,31 @@ def alert_text(candidate: AlertCandidate, txn: RuleInput, *, roast: bool) -> str
     if roast:
         return f"{amount} in one go at {merchant}. Bold move."
     return f"Large spend: {amount} at {merchant}."
+
+
+def _roast_closing(month: Summary, budget_paise: int | None) -> str:
+    percent = budget_percent(month.total_paise, budget_paise)
+    if percent is None:
+        return "No budget, no limits, no idea."
+    if percent >= 100:
+        return "Over budget. The wallet has left the chat."
+    if percent >= 50:
+        return "The budget is sweating."
+    return "Still under half the budget. Suspiciously responsible."
+
+
+def daily_report_text(
+    now: str, today: Summary, month: Summary, *, budget_paise: int | None, open_reviews: int, roast: bool
+) -> str:
+    """22:00 IST report: today in full, the month's budget line, and how many payments await an answer."""
+    local = datetime.strptime(now, TIMESTAMP_FORMAT).replace(tzinfo=UTC).astimezone(IST)
+    month_line = summary_text(f"{local:%B}", month, budget_paise=budget_paise, with_budget=True).splitlines()[
+        0
+    ]
+    lines = [f"Daily report, {local:%d %b}", summary_text("Today", today, with_budget=False), month_line]
+    if open_reviews:
+        plural = "" if open_reviews == 1 else "s"
+        lines.append(f"{open_reviews} payment{plural} awaiting review: /review")
+    if roast:
+        lines.append(_roast_closing(month, budget_paise))
+    return "\n".join(lines)

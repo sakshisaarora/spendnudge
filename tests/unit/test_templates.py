@@ -4,7 +4,8 @@ import pytest
 
 from spendnudge.domain.models import Kind
 from spendnudge.domain.rules import AlertCandidate, Rule, RuleInput
-from spendnudge.domain.templates import alert_text
+from spendnudge.domain.templates import alert_text, daily_report_text
+from spendnudge.domain.totals import Summary
 
 # 23:30 IST on 28 Nov.
 TXN = RuleInput(
@@ -82,5 +83,69 @@ def test_missing_merchant_reads_naturally():
 @pytest.mark.parametrize("candidate", ALL)
 def test_wording_never_mentions_body_or_health(candidate, roast):
     text = alert_text(candidate, TXN, roast=roast).lower()
+    banned = ("fat", "weight", "calorie", "diet", "health", "body", "belly", "sleep", "junk", "gym")
+    assert not [word for word in banned if word in text]
+
+
+NOW = "2026-11-29T16:30:00Z"  # 22:00 IST
+TODAY = Summary(170000, 2, (("food_delivery", 120000), ("eating_out", 50000)), 0, 0)
+MONTH = Summary(421100, 9, (("food_delivery", 331200),), 89900, 1)
+EMPTY = Summary(0, 0, (), 0, 0)
+
+
+def test_daily_report_with_budget_and_open_reviews():
+    assert daily_report_text(NOW, TODAY, MONTH, budget_paise=500000, open_reviews=1, roast=False) == (
+        "Daily report, 29 Nov\n"
+        "Today: Rs 1,700 across 2 payments\n"
+        "food delivery Rs 1,200\n"
+        "eating out Rs 500\n"
+        "November: Rs 4,211 of Rs 5,000 budget (84%)\n"
+        "1 payment awaiting review: /review"
+    )
+
+
+def test_daily_report_without_budget_or_reviews():
+    assert daily_report_text(NOW, TODAY, MONTH, budget_paise=None, open_reviews=0, roast=False) == (
+        "Daily report, 29 Nov\n"
+        "Today: Rs 1,700 across 2 payments\n"
+        "food delivery Rs 1,200\n"
+        "eating out Rs 500\n"
+        "November: Rs 4,211. No budget set: /budget 15000"
+    )
+
+
+def test_daily_report_on_a_quiet_day():
+    text = daily_report_text(NOW, EMPTY, EMPTY, budget_paise=500000, open_reviews=3, roast=False)
+    assert text == (
+        "Daily report, 29 Nov\n"
+        "Today: nothing logged yet.\n"
+        "November: Rs 0 of Rs 5,000 budget (0%)\n"
+        "3 payments awaiting review: /review"
+    )
+
+
+@pytest.mark.parametrize(
+    ("month_paise", "budget", "line"),
+    [
+        (200000, 500000, "Still under half the budget. Suspiciously responsible."),
+        (421100, 500000, "The budget is sweating."),
+        (500000, 500000, "Over budget. The wallet has left the chat."),
+        (421100, None, "No budget, no limits, no idea."),
+    ],
+)
+def test_daily_report_roast_adds_one_closing_line(month_paise, budget, line):
+    month = Summary(month_paise, 5, (), 0, 0)
+    text = daily_report_text(NOW, TODAY, month, budget_paise=budget, open_reviews=0, roast=True)
+    assert text.splitlines()[-1] == line
+    gentle = daily_report_text(NOW, TODAY, month, budget_paise=budget, open_reviews=0, roast=False)
+    assert text == gentle + "\n" + line
+
+
+@pytest.mark.parametrize(
+    ("month_paise", "budget"), [(200000, 500000), (421100, 500000), (500000, 500000), (1, None)]
+)
+def test_daily_report_roast_never_mentions_body_or_health(month_paise, budget):
+    month = Summary(month_paise, 5, (), 0, 0)
+    text = daily_report_text(NOW, TODAY, month, budget_paise=budget, open_reviews=0, roast=True).lower()
     banned = ("fat", "weight", "calorie", "diet", "health", "body", "belly", "sleep", "junk", "gym")
     assert not [word for word in banned if word in text]
