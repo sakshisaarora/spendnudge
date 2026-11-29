@@ -2,6 +2,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from spendnudge.domain.models import LlmCall
+from spendnudge.domain.totals import SpendRow
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,30 @@ def apply_review_answer(
         (status, kind, category, keeps_duplicate_link, keeps_duplicate_link, transaction_id),
     )
     return cursor.rowcount == 1
+
+
+def spend_rows(conn: sqlite3.Connection, start_utc: str, end_utc: str) -> list[SpendRow]:
+    """Every transaction in [start, end); which ones count is decided by `domain.totals`."""
+    rows = conn.execute(
+        "SELECT amount_paise, kind, category, status FROM transactions"
+        " WHERE occurred_at >= ? AND occurred_at < ?",
+        (start_utc, end_utc),
+    ).fetchall()
+    return [SpendRow(r["amount_paise"], r["kind"], r["category"], r["status"]) for r in rows]
+
+
+def get_settings(conn: sqlite3.Connection) -> sqlite3.Row:
+    return conn.execute("SELECT monthly_budget_paise, roast_mode FROM settings WHERE id = 1").fetchone()
+
+
+def set_monthly_budget(conn: sqlite3.Connection, budget_paise: int, now: str) -> None:
+    conn.execute(
+        "UPDATE settings SET monthly_budget_paise = ?, updated_at = ? WHERE id = 1", (budget_paise, now)
+    )
+
+
+def set_roast_mode(conn: sqlite3.Connection, enabled: bool, now: str) -> None:
+    conn.execute("UPDATE settings SET roast_mode = ?, updated_at = ? WHERE id = 1", (int(enabled), now))
 
 
 def set_message_status(conn: sqlite3.Connection, message_id: int, status: str) -> None:
