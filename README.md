@@ -72,7 +72,7 @@ Optional, to see the full experience:
 
 | Command | What it does |
 |---|---|
-| `pytest -q` | 392 tests (unit + integration, fake LLM and notifier, no network) |
+| `pytest -q` | 393 tests (unit + integration, fake LLM and notifier, no network) |
 | `ruff check src tests eval scripts` | Lint (also runs in CI on Python 3.11 and 3.13) |
 | `python scripts/demo_failures.py` | Replays 11 failure modes offline and prints how each is handled |
 | `python -m eval.run_eval --no-llm` | Runs the 40-message eval without Gemini (drop `--no-llm` to use a real key). Rewrites `eval/RESULTS.md` |
