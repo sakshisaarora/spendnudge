@@ -38,7 +38,7 @@ SMS = {
     "(UPI Ref 533411112222). Not you? Call 18002586161",
     "swiggy": "INR 899.00 spent on your Credit Card XX9876 at SWIGGY on 28/11/2026 23:58. "
     "Avl Lmt: INR 45,210.50",
-    "swiggy_large": "INR 1,899.00 spent on your Credit Card XX9876 at SWIGGY on 28/11/2026 20:10. "
+    "amazon_large": "INR 1,899.00 spent on your Credit Card XX9876 at AMAZON on 28/11/2026 20:10. "
     "Avl Lmt: INR 44,210.50",
     "newstore": "INR 1,250.00 spent on your Credit Card XX9876 at NEWSTORE on 28/11/2026 12:00. "
     "Avl Lmt: INR 43,000.00",
@@ -307,9 +307,10 @@ def budget_unset_and_changed() -> Iterator[Check]:
 
 def telegram_failure() -> Iterator[Check]:
     with environment() as env:
-        env.alias("swiggy", "food_delivery")
+        # Not food, so only the large-spend rule fires, whatever the hour.
+        env.alias("amazon", "shopping")
         env.notifier.delivers = False
-        env.post(SMS["swiggy_large"])
+        env.post(SMS["amazon_large"])
         [alert] = env.rows("SELECT id, status, attempts, created_at, body FROM alerts")
         yield (
             f"Telegram down: '{alert['body']}' stored as {alert['status']}, attempts {alert['attempts']}",
