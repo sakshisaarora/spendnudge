@@ -8,11 +8,11 @@ data/real/
 # Throwaway Phase 0 experiments; may contain real anonymized SMS
 spikes/
 
-# Private prep: never pushed (plans, decision log, interview prep, setup notes)
+# Local notes, never committed
 private/
 CLAUDE.local.md
 
-# Claude Code local config, commands and agents
+# Local editor and tool config
 .claude/
 
 # Python and tooling
