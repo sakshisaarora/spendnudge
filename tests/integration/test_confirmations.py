@@ -1,10 +1,20 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from spendnudge import main, pipeline
 from spendnudge.domain.models import Category, CategoryResult, ReviewReason
 from spendnudge.main import create_app
 from spendnudge.storage.db import connect, init_db
 from tests.conftest import load_sms
+
+NOON_IST = "2026-11-29T06:30:00Z"
+
+
+# These tests check confirmation wording; a food order at 23:00-04:00 IST would add a late-night nudge.
+@pytest.fixture(autouse=True)
+def daytime(monkeypatch):
+    monkeypatch.setattr(main, "utc_now", lambda: NOON_IST)
+    monkeypatch.setattr(pipeline, "utc_now", lambda: NOON_IST)
 
 
 class FakeNotifier:
