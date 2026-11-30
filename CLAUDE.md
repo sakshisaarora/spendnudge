@@ -1,6 +1,6 @@
 # CLAUDE.md: engineering rules for this repo
 
-Read `intent.md` first. Also follow `CLAUDE.local.md` if present.
+Read `intent.md` first.
 
 Optimize for code that is simple, tested and easy to explain.
 

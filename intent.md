@@ -56,8 +56,8 @@ Duplicate SMS or SMS plus chat entry for the same payment; OTP or promo SMS reac
 4. Make failure visible and demonstrable.
 5. Intervene early. Timely feedback is the product.
 
-## 10. Open questions for the spec (decide, justify, log in DECISIONS.md)
+## 10. Open questions for the spec (decide and justify in spec.md)
 Stack and framework; schema (raw message separate from parsed transaction); dedupe key; parser registry vs LLM-first; confidence thresholds; review flow; alert dedupe; Telegram polling vs webhook; scheduler; eval method and test-set size; deployment; what is cut first.
 
-## 11. What I want from Claude Code
-Work in small phases. Before coding each phase, explain the plan in plain English. Record each design decision with alternatives and tradeoffs. Ask clarifying questions rather than assuming.
+## 11. Working approach
+Work in small phases: plan each phase in plain English before coding, record each design decision with alternatives and tradeoffs, and ask clarifying questions rather than assuming.
